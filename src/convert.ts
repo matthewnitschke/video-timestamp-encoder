@@ -29,6 +29,10 @@ const FFMPEG = process.env.FFMPEG ?? 'ffmpeg'
 const FFPROBE = process.env.FFPROBE ?? 'ffprobe'
 export const FONT = path.join(import.meta.dirname, 'B612Mono-Regular.ttf')
 
+const OVERLAY_DIR = path.join(import.meta.dirname, 'rust-overlay')
+const RUST_OVERLAY =
+  process.env.RUST_OVERLAY ?? path.join(OVERLAY_DIR, 'target', 'release', 'video-date-overlay')
+
 export async function convertToMp4(filePath: string) {
   log.info('Converting to mp4', { filePath })
   if (filePath.toLowerCase().endsWith('.mp4')) return;
@@ -132,6 +136,29 @@ export async function burnOverlay(
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
   
+}
+
+export async function burnOverlayRust(filePath: string): Promise<void> {
+  if (!filePath.toLowerCase().endsWith('.mp4')) return;
+
+  const file = path.basename(filePath);
+
+  if ((await getFormatTag(filePath, 'burned')) === '1') {
+    log.info(`${filePath}: already burned, skipping`)
+    return
+  }
+
+  if (!existsSync(RUST_OVERLAY)) {
+    throw new Error(
+      `missing ${RUST_OVERLAY}; build it with "cargo build --release" in ${OVERLAY_DIR}`,
+    )
+  }
+
+  log.info('Burning overlay (rust)', filePath)
+
+  await run(RUST_OVERLAY, ['--in-place', '--quiet', filePath])
+
+  log.info(`Burned overlay: ${file}`)
 }
 
 export function isVideoFile(filename: string): boolean {

@@ -2,7 +2,7 @@ import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import path from 'node:path';
 import { FileWatcher } from './watcher.ts';
-import { burnOverlay, convertToMp4 } from './convert.ts';
+import { burnOverlay, burnOverlayRust, convertToMp4 } from './convert.ts';
 import { Logger } from 'tslog';
 
 const log = new Logger();
@@ -14,7 +14,7 @@ const watcher = new FileWatcher(
   path.resolve(DIR), 
   async (file) => {
     await convertToMp4(file);
-    await burnOverlay(file);
+    // await burnOverlay(file);
   },
   (e) => log.error('ERROR', e)
 );
@@ -50,6 +50,18 @@ app.get('/sync', (c) => {
   watcher.reProcess();
 
   return c.redirect('/')
+})
+
+app.get('/test', async (c) => {
+  let start = new Date();
+
+  // await burnOverlay(path.join(import.meta.dirname, '2025-01-21_19-50-09.mp4'))
+  await burnOverlayRust(path.join(import.meta.dirname, '2025-01-21_19-50-09.mp4'))
+
+  let end = new Date();
+
+  console.log(end.getTime() - start.getTime())
+  return c.text(`${end.getTime() - start.getTime()}`)
 })
 
 serve({

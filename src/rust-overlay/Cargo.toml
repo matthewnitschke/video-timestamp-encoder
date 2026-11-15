@@ -1,0 +1,10 @@
+[package]
+name = "video-date-overlay"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[dependencies]
+ffmpeg = { package = "ffmpeg-next", version = "9.1.0" }
+fontdue = "0.9"
+anyhow = "1"
