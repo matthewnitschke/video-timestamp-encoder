@@ -1,0 +1,134 @@
+import { existsSync } from 'node:fs'
+import { mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { Logger } from 'tslog';
+import { run } from './utils.ts';
+
+let log = new Logger({ name: 'burn-overlay' });
+
+const FFMPEG = process.env.FFMPEG ?? 'ffmpeg'
+const FFPROBE = process.env.FFPROBE ?? 'ffprobe'
+export const FONT = path.join(import.meta.dirname, 'B612Mono-Regular.ttf')
+
+const OVERLAY_DIR = path.join(import.meta.dirname, 'rust-overlay')
+const RUST_OVERLAY =
+  process.env.RUST_OVERLAY ?? path.join(OVERLAY_DIR, 'target', 'release', 'video-date-overlay')
+
+export async function burnOverlay(
+  filePath: string,
+): Promise<void> {
+  if (!filePath.toLowerCase().endsWith('.mp4')) return;
+
+  const dir = path.dirname(filePath);
+  const file = path.basename(filePath);
+
+  if (await hasBurnedOverlay(filePath)) {
+    log.info(`already burned, skipping`, filePath)
+    return
+  }
+
+  const label = await getCreationTime(filePath)
+  const workingPath = path.join(dir, `.${file}.in_progress.mp4`)
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'filename-overlay-'))
+  const textFile = path.join(tmpDir, 'label.txt')
+
+  log.info('burning', file, label)
+
+  try {
+    await writeFile(textFile, label, 'utf8')
+
+    const filter =
+      `drawtext=fontfile=${escapeFilterValue(FONT)}` +
+      `:textfile=${escapeFilterValue(textFile)}` +
+      ':x=w/48:y=h/48:fontsize=sqrt(w*w+h*h)/42' +
+      ':fontcolor=white'
+
+    await run(FFMPEG, [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      '-i',
+      filePath,
+      '-map_metadata',
+      '0',
+      '-metadata',
+      'burned=1',
+      '-movflags',
+      'use_metadata_tags',
+      '-vf',
+      filter,
+      '-c:v',
+      'libx264',
+      '-crf',
+      '18',
+      '-preset',
+      'fast',
+      '-c:a',
+      'copy',
+      workingPath,
+    ])
+
+    await rm(filePath)
+    await rename(workingPath, filePath)
+  } catch (error) {
+    await rm(workingPath, { force: true }).catch(() => {})
+    throw error;
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+export async function burnOverlayRust(filePath: string): Promise<void> {
+  if (!filePath.toLowerCase().endsWith('.mp4')) return;
+
+  const file = path.basename(filePath);
+
+  if (await hasBurnedOverlay(filePath)) {
+    log.info(`already burned, skipping`, filePath)
+    return
+  }
+
+  if (!existsSync(RUST_OVERLAY)) {
+    throw new Error(
+      `missing ${RUST_OVERLAY}; build it with "cargo build --release" in ${OVERLAY_DIR}`,
+    )
+  }
+
+  log.info('Burning overlay (rust)', filePath)
+
+  await run(RUST_OVERLAY, ['--in-place', '--quiet', filePath])
+
+  log.info(`Burned overlay: ${file}`)
+}
+
+
+async function getCreationTime(filePath: string): Promise<string> {
+  // 2025-01-21_19-50-09
+  let date = path.basename(filePath).split('_')[0];
+  let [year, month, day] = date.split('-');
+  return `${parseInt(month)}/${parseInt(day)}/${parseInt(year)}`
+}
+
+export async function hasBurnedOverlay(filePath: string): Promise<boolean> {
+  try {
+    const stdout = await run(FFPROBE, [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-show_format',
+      filePath,
+    ])
+
+    let val = JSON.parse(stdout)?.format?.tags?.['burned']
+    return val === '1'
+  } catch {
+    return false
+  }
+}
+
+function escapeFilterValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'")
+}

@@ -4,6 +4,8 @@
     "module": "NodeNext",
     "strict": true,
     "skipLibCheck": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx",
     "types": [
       "node"
     ],

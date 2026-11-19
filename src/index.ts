@@ -2,10 +2,11 @@ import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import path from 'node:path';
 import { FileWatcher } from './watcher.ts';
-import { burnOverlay, burnOverlayRust, convertToMp4 } from './convert.ts';
-import { Logger } from 'tslog';
+import { convertToMp4 } from './convert.ts';
+import fs from 'node:fs/promises'
+import { streamSSE } from 'hono/streaming';
+import { burnOverlayRust } from './burn-overlay.ts';
 
-const log = new Logger();
 
 const DIR = process.env.MEDIA_DIR
 if (!DIR) throw Error('Missing MEDIA_DIR env var')
@@ -14,22 +15,11 @@ const watcher = new FileWatcher(
   path.resolve(DIR), 
   async (file) => {
     await convertToMp4(file);
-    // await burnOverlay(file);
-  },
-  (e) => log.error('ERROR', e)
+    await burnOverlayRust(file);
+  }
 );
 
 const app = new Hono()
-
-function formatTime(duration: Temporal.Duration | undefined) {
-  if (!duration) return '';
-
-  let hour = Math.abs(duration.hours);
-  let min = Math.abs(duration.minutes);
-  let sec = Math.abs(duration.seconds);
-
-  return `(${hour}hr ${min}min ${sec}sec)`
-}
 
 app.get('/', (c) => {
   let timeSince = watcher.processing?.startTime
@@ -46,23 +36,15 @@ app.get('/', (c) => {
   )
 })
 
-app.get('/sync', (c) => {
-  watcher.reProcess();
+function formatTime(duration: Temporal.Duration | undefined) {
+  if (!duration) return '';
 
-  return c.redirect('/')
-})
+  let hour = Math.abs(duration.hours);
+  let min = Math.abs(duration.minutes);
+  let sec = Math.abs(duration.seconds);
 
-app.get('/test', async (c) => {
-  let start = new Date();
-
-  // await burnOverlay(path.join(import.meta.dirname, '2025-01-21_19-50-09.mp4'))
-  await burnOverlayRust(path.join(import.meta.dirname, '2025-01-21_19-50-09.mp4'))
-
-  let end = new Date();
-
-  console.log(end.getTime() - start.getTime())
-  return c.text(`${end.getTime() - start.getTime()}`)
-})
+  return `(${hour}hr ${min}min ${sec}sec)`
+}
 
 serve({
   fetch: app.fetch,

@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import { access, constants, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { Logger } from 'tslog';
+import { hasBurnedOverlay } from './burn-overlay.ts';
+import { pathExists } from './utils.ts';
 
 const log = new Logger({ name: 'watcher' })
 
@@ -12,68 +14,86 @@ export class FileWatcher {
     startTime: Date
   } | undefined;
 
-
   errors: Error[] = []
 
   private onProcess: (path: string) => Promise<void>;
-  private onError: (e: Error) => void;
   private dir: string;
 
-  constructor(dir: string, onProcess: (path: string) => Promise<void>, onError: (e: Error) => void) {
+  constructor(
+    dir: string, 
+    onProcess: (path: string) => Promise<void>,
+  ) {
     this.dir = dir;
     this.onProcess = onProcess;
-    this.onError = onError;
+
+    this.cycle();
 
     fs.watch(
       dir, 
       { recursive: true }, 
       (eventType, filename) => {
-        if (!filename) return;
-        if (filename.includes('in_progress')) return;
-        
-        const abs = path.resolve(dir, filename);
-        this.queue.add(abs);
-      } 
-    ).on('error', this.handleError);
+        if (!filename || eventType !== 'change') return;
+        this.addToQueue(filename)
+      }
+    ).on('error', (error) => this.handleError(error));
 
-    this.cycle();
+    this.initializeQueue();
   }
 
-  async reProcess() {
+  async addToQueue(filename: string) {
+
+    // dont add in-progress conversions to the queue
+    if (
+      filename.includes('.in_progress.') || 
+      filename.includes('.overlaid.') || 
+      filename.includes('.partial.')
+    ) return;
+    
+    const absPath = path.resolve(this.dir, filename);
+    
+    // if the file is moved outside of the path, it reports the _old_
+    // location. Only process for files in the dir
+    if (!await pathExists(absPath)) return;
+    
+    // if the overlay has already been burned, skip adding to the queue
+    if (await hasBurnedOverlay(absPath)) return;
+
+    this.queue.add(absPath);
+  }
+
+  private async initializeQueue() {
     const entries = await readdir(this.dir, { withFileTypes: true, recursive: true });
 
     entries
       .filter((ent) => ent.isFile())
-      .map((ent) => path.resolve(this.dir, ent.name))
-      .forEach((ent) => this.queue.add(ent))
+      .map((ent) => path.join(ent.parentPath, ent.name))
+      .forEach((filePath) => this.addToQueue(filePath))
   }
 
-  private cycle() {
-    setTimeout(async () => {
-      await this.process();
-      this.cycle()
-    }, 250)
-  }
+  private async cycle() {
+    const _recycle = () => setTimeout(() => { void this.cycle(); }, 250);
 
-  private async process() {
     const filePath = this.queue.values().next().value
-    if (!filePath) return;
+    if (!filePath) {
+      _recycle()
+      return;
+    };
+
     this.queue.delete(filePath);
     this.processing = {
       fileName: path.basename(filePath),
       startTime: new Date()
     }
 
-    // if the file is moved outside of the path, it reports the _old_
-    // location. Only process for files in the dir
-    if (!await this.checkPathExists(filePath)) return;
-    
     try {
       await this.onProcess(filePath)
     } catch(e) {
       this.handleError(e);
     } finally {
       this.processing = undefined;
+      
+      // start another cycle
+      _recycle()
     }
   }
 
@@ -86,15 +106,6 @@ export class FileWatcher {
       this.errors.push(new Error(`Unknown Error: ${error}`))
     }
 
-    this.onError(this.errors[this.errors.length - 1]);
-  }
-
-  private async checkPathExists(path: string) {
-    try {
-      await access(path, constants.F_OK);
-      return true;
-    } catch {
-      return false;
-    }
+    log.error(this.errors[this.errors.length - 1])
   }
 }
