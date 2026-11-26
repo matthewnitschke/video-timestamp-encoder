@@ -81,6 +81,7 @@ export async function burnOverlay(
 }
 
 export async function burnOverlayRust(filePath: string): Promise<void> {
+  log.info('burn overlay', filePath)
   if (!filePath.toLowerCase().endsWith('.mp4')) return;
 
   const file = path.basename(filePath);

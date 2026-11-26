@@ -7,16 +7,16 @@ const log = new Logger({ name: 'convert' });
 
 const FFMPEG = process.env.FFMPEG ?? 'ffmpeg'
 
-export async function convertToMp4(filePath: string) {
+export async function convertToMp4(filePath: string): Promise<string> {
   log.info('Converting to mp4', { filePath })
-  if (filePath.toLowerCase().endsWith('.mp4')) return;
+  if (filePath.toLowerCase().endsWith('.mp4')) return filePath;
 
   const outputPath = filePath.replace(/\.[^.]+$/, '.mp4')
   const outputName = path.basename(outputPath)
 
   if (await pathExists(outputPath)) {
     console.log(`${filePath}: ${outputName} already exists, skipping`)
-    return;
+    return filePath;
   }
 
   try {
@@ -39,6 +39,8 @@ export async function convertToMp4(filePath: string) {
     ])
 
     await rm(filePath)
+
+    return outputPath;
   } catch (error) {
     await rm(outputPath, { force: true }).catch(() => {})
     throw error;

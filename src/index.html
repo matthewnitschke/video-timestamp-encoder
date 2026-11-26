@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video queue</title>
+  <style>
+    body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2rem; }
+    pre { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Video queue</h1>
+  <pre id="status">Connecting…</pre>
+  <button id="process">Process</button>
+  <script>
+    const status = document.getElementById('status')
+    const source = new EventSource('/')
+
+    source.addEventListener('status', (event) => {
+      const update = JSON.parse(event.data)
+      const runtime = update.runtime ? ' ' + update.runtime : ''
+      const item = update.currentItem ? ' — ' + update.currentItem : ''
+
+      status.textContent = [
+        'Queue size: ' + update.queueSize,
+        update.processingItem ? 'Processing:' + runtime + item : 'Processing: none'
+      ].join('\n')
+    })
+
+    source.onerror = () => {
+      status.textContent = 'Connection lost. Reconnecting…'
+    }
+
+    document.getElementById('process').addEventListener('click', () => {
+      fetch('/process', {method: 'post'})
+    })
+  </script>
+</body>
+</html>

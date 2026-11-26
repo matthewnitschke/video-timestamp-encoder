@@ -1,9 +1,8 @@
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import path from 'node:path';
-import { FileWatcher } from './watcher.ts';
 import { convertToMp4 } from './convert.ts';
-import fs, { readdir } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { streamSSE } from 'hono/streaming';
 import { burnOverlayRust, hasBurnedOverlay } from './burn-overlay.ts';
 import { ProcessQueue } from './process-queue.ts';
@@ -14,22 +13,39 @@ if (!DIR) throw Error('Missing MEDIA_DIR env var')
 
 const processQueue = new ProcessQueue<string>(
   async (file) => {
-    await convertToMp4(file);
-    await burnOverlayRust(file);
+    let newFile = await convertToMp4(file);
+    await burnOverlayRust(newFile);
   }
 )
 
 const app = new Hono()
 
+const statusPage = await readFile(new URL('./index.html', import.meta.url), 'utf8')
+
 app.get('/', (c) => {
-  return c.text(
-    [
-      `Queue size: ${processQueue.size}`,
-      processQueue.processing 
-        ? `Processing: ${formatTime(processQueue.currentRuntime)} `
-        : `Processing: none`
-    ].join('\n')
-  )
+  // EventSource asks for text/event-stream; a normal browser visit gets the page.
+  if (!c.req.header('accept')?.includes('text/event-stream')) {
+    return c.html(statusPage)
+  }
+
+  c.header('Cache-Control', 'no-cache, no-transform')
+
+  return streamSSE(c, async (stream) => {
+    const publish = async () => {
+      await stream.writeSSE({
+        event: 'status',
+        data: JSON.stringify(buildStatus()),
+      })
+    }
+
+    await publish()
+
+    while (!c.req.raw.signal.aborted) {
+      await stream.sleep(500)
+      if (c.req.raw.signal.aborted) break
+      await publish()
+    }
+  })
 })
 
 app.post('/process', async (c) => {
@@ -55,7 +71,7 @@ app.post('/process', async (c) => {
     processQueue.add(file);
   }
 
-  return c.redirect('/');
+  return c.text('ok');
 })
 
 function formatTime(duration: Temporal.Duration | undefined) {
@@ -66,6 +82,17 @@ function formatTime(duration: Temporal.Duration | undefined) {
   let sec = Math.abs(duration.seconds);
 
   return `(${hour}hr ${min}min ${sec}sec)`
+}
+
+function buildStatus() {
+  const currentItem = processQueue.currentItem
+
+  return {
+    queueSize: processQueue.size,
+    processingItem: processQueue.processing,
+    currentItem: currentItem ? path.basename(currentItem) : undefined,
+    runtime: formatTime(processQueue.currentRuntime) || undefined,
+  }
 }
 
 serve({
