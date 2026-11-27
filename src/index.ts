@@ -6,6 +6,7 @@ import { readFile, readdir } from 'node:fs/promises'
 import { streamSSE } from 'hono/streaming';
 import { burnOverlayRust, hasBurnedOverlay } from './burn-overlay.ts';
 import { ProcessQueue } from './process-queue.ts';
+import { ConvertibleFilesMonitor } from './convertable-files-monitor.ts';
 
 
 const DIR = process.env.MEDIA_DIR
@@ -17,6 +18,7 @@ const processQueue = new ProcessQueue<string>(
     await burnOverlayRust(newFile);
   }
 )
+const convertibleFilesMonitor = new ConvertibleFilesMonitor(DIR);
 
 const app = new Hono()
 
@@ -49,27 +51,7 @@ app.get('/', (c) => {
 })
 
 app.post('/process', async (c) => {
-  const entries = await readdir(
-    path.resolve(DIR), 
-    { withFileTypes: true, recursive: true },
-  );
-
-  for (let entry of entries) {
-    if (!entry.isFile()) continue;
-
-    const file = path.resolve(DIR, path.join(entry.parentPath, entry.name));
-
-    // dont add in-progress conversions to the queue
-    if (
-      file.includes('.in_progress.') || 
-      file.includes('.overlaid.') || 
-      file.includes('.partial.')
-    ) continue;
-
-    if (await hasBurnedOverlay(file)) continue;
-
-    processQueue.add(file);
-  }
+  processQueue.add(...convertibleFilesMonitor.files)
 
   return c.text('ok');
 })
@@ -92,6 +74,7 @@ function buildStatus() {
     processingItem: processQueue.processing,
     currentItem: currentItem ? path.basename(currentItem) : undefined,
     runtime: formatTime(processQueue.currentRuntime) || undefined,
+    convertibleFilesCount: convertibleFilesMonitor.files.size,
   }
 }
 

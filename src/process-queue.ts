@@ -61,29 +61,35 @@ export class ProcessQueue<T> {
    * Enqueues an item and returns immediately. The returned promise settles
    * when this item has been processed, but it does not need to be awaited.
    */
-  add(item: T): Promise<void> {
+  add(...items: T[]): Promise<void> {
     if (this.stopped) {
       const rejected = Promise.reject(new Error('ProcessQueue is stopped'))
       void rejected.catch(() => {})
       return rejected
     }
 
-    let resolve!: () => void
-    let reject!: (reason: unknown) => void
+    let promises: Promise<void>[] = []
 
-    const completed = new Promise<void>((res, rej) => {
-      resolve = res
-      reject = rej
-    })
+    for (let item of items) {
+      let resolve!: () => void
+      let reject!: (reason: unknown) => void
+  
+      const completed = new Promise<void>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+  
+      // Mark the promise handled so fire-and-forget callers don't produce an
+      // unhandled rejection; awaiting callers still receive the error.
+      void completed.catch(() => {})
+  
+      this.queue.push({ item, resolve, reject })
+      promises.push(completed);
+    }
 
-    // Mark the promise handled so fire-and-forget callers don't produce an
-    // unhandled rejection; awaiting callers still receive the error.
-    void completed.catch(() => {})
-
-    this.queue.push({ item, resolve, reject })
     this.wakeWorker()
 
-    return completed
+    return Promise.all(promises) as unknown as Promise<void>;
   }
 
   /**

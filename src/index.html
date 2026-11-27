@@ -15,6 +15,7 @@
   <button id="process">Process</button>
   <script>
     const status = document.getElementById('status')
+    const processButton = document.getElementById('process')
     const source = new EventSource('/')
 
     source.addEventListener('status', (event) => {
@@ -26,13 +27,22 @@
         'Queue size: ' + update.queueSize,
         update.processingItem ? 'Processing:' + runtime + item : 'Processing: none'
       ].join('\n')
+
+      const isProcessing = !!update.processingItem;
+      if (isProcessing) {
+        processButton.textContent = `Processing...`
+        processButton.disabled = true
+      } else {
+        processButton.disabled = false
+        processButton.textContent = `Process ${update.convertibleFilesCount > 0 ? `(${update.convertibleFilesCount})` : ''}` 
+      }
     })
 
     source.onerror = () => {
       status.textContent = 'Connection lost. Reconnecting…'
     }
 
-    document.getElementById('process').addEventListener('click', () => {
+    processButton.addEventListener('click', () => {
       fetch('/process', {method: 'post'})
     })
   </script>
