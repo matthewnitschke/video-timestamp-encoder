@@ -1,0 +1,13 @@
+[package]
+name = "video-concat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[dependencies]
+ffmpeg = { package = "ffmpeg-next", version = "9.1.0" }
+anyhow = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
