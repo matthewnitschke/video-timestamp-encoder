@@ -1,4 +1,5 @@
 mod canvas;
+mod chapters;
 mod cli;
 mod concat;
 mod paths;
@@ -120,6 +121,9 @@ fn report_benchmark(report: &report::Report) {
     );
     println!("  encoder    : {}", report.encoder);
     println!("  frames     : {}", report.frames);
+    if report.chapters > 0 {
+        println!("  chapters   : {}", report.chapters);
+    }
     println!("  total      : {:.3}s", seconds);
     if !report.remux {
         println!(

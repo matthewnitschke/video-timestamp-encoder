@@ -13,20 +13,26 @@ USAGE:
 
 CANVAS:
     Mixed portrait/landscape inputs are fitted to one canvas, centred with
-    black bars, like an iMovie project: the first clip sets the orientation
-    and all clips set the maximum resolution. Nothing is cropped.
-        --width <PX>            Override canvas width (height from first clip)
-        --height <PX>           Override canvas height (width from first clip)
+    black bars, like an iMovie project: the largest clip sets the resolution
+    and orientation (landscape wins ties). Nothing is cropped.
+        --width <PX>            Override canvas width (height from project aspect)
+        --height <PX>           Override canvas height (width from project aspect)
     -r, --fps <RATE>            Output frame rate, e.g. 30 or 30000/1001
                                 [default: from the first clip]
         --no-audio              Drop audio instead of concatenating it
         --no-remux              Force a full re-encode even if clips match
 
+CHAPTERS:
+        --chapters              Add one marker per day, titled Jun 12th.
+                                The day is read from YYYY-MM-DD in each input
+                                filename; consecutive clips from one day share
+                                a single marker.
+
 ENCODING:
     -e, --encoder <NAME>        auto, videotoolbox, nvenc, qsv, libx264, or any
                                  ffmpeg encoder name [default: auto = libx264,
                                  with a hardware encoder as fallback]
-        --crf <F>               Quality for software encoders [default: 18]
+        --crf <F>               Quality for software encoders [default: 16]
         --preset <NAME>         x264 preset [default: veryfast]
         --bitrate <RATE>        Bitrate for hardware encoders, e.g. 12M, 8000k.
                                 Default: derived from resolution and frame rate
@@ -66,6 +72,7 @@ pub struct Options {
     pub fps: Option<(u32, u32)>,
     pub audio: bool,
     pub no_remux: bool,
+    pub chapters: bool,
     pub encoder: EncoderChoice,
     pub crf: f64,
     pub preset: String,
@@ -94,8 +101,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
     let mut fps = None;
     let mut audio = true;
     let mut no_remux = false;
+    let mut chapters = false;
     let mut encoder = EncoderChoice::Auto;
-    let mut crf = 18.0;
+    let mut crf = 16.0;
     let mut preset = "veryfast".to_string();
     let mut bitrate = None;
     let mut bpp = 0.20;
@@ -129,6 +137,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
             "-r" | "--fps" => fps = Some(parse_rate(&take_value("--fps", inline)?)?),
             "--no-audio" => audio = false,
             "--no-remux" => no_remux = true,
+            "--chapters" => chapters = true,
             "-e" | "--encoder" => {
                 encoder = match take_value("--encoder", inline)?.as_str() {
                     "auto" => EncoderChoice::Auto,
@@ -189,6 +198,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
         fps,
         audio,
         no_remux,
+        chapters,
         encoder,
         crf,
         preset,

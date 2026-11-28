@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context as _, Result};
 use ffmpeg::codec::context::Context as CodecContext;
 use ffmpeg::format::Pixel;
-use ffmpeg::{codec, format, media, Rational};
+use ffmpeg::{codec, color, format, media, Rational};
 
 use crate::rotate::Rotation;
 
@@ -19,6 +19,14 @@ pub struct InputInfo {
     pub stream_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorInfo {
+    pub space: color::Space,
+    pub range: color::Range,
+    pub primaries: color::Primaries,
+    pub transfer: color::TransferCharacteristic,
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoInfo {
     pub codec_id: codec::Id,
@@ -28,6 +36,7 @@ pub struct VideoInfo {
     pub display_width: u32,
     pub display_height: u32,
     pub pixel_format: Pixel,
+    pub color: ColorInfo,
     pub rotation: Rotation,
     pub fps: Rational,
     pub time_base: Rational,
@@ -94,6 +103,12 @@ pub fn probe(path: &Path) -> Result<InputInfo> {
         display_width,
         display_height,
         pixel_format: decoder.format(),
+        color: ColorInfo {
+            space: decoder.color_space(),
+            range: decoder.color_range(),
+            primaries: decoder.color_primaries(),
+            transfer: decoder.color_transfer_characteristic(),
+        },
         rotation,
         fps: pick_frame_rate(video_stream.avg_frame_rate(), video_stream.rate()),
         time_base: video_stream.time_base(),

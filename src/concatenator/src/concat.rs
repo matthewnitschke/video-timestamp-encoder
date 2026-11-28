@@ -19,9 +19,10 @@ use ffmpeg::{
 };
 
 use crate::canvas::{self, Rect, Size};
+use crate::chapters::{self, DayChapter};
 use crate::cli::{EncoderChoice, Options};
 use crate::paths::{temp_output, TempPath};
-use crate::probe::{InputInfo, VideoInfo};
+use crate::probe::{ColorInfo, InputInfo, VideoInfo};
 use crate::report::Report;
 use crate::rotate::Rotation;
 use crate::remux;
@@ -49,14 +50,20 @@ pub fn run(opts: &Options, infos: &[InputInfo]) -> Result<Report> {
         );
     }
 
+    let chapters = if opts.chapters {
+        chapters::build(infos)?
+    } else {
+        Vec::new()
+    };
+
     if remux::can_remux(infos, opts) {
-        return remux::run(infos, opts);
+        return remux::run(infos, opts, &chapters);
     }
 
-    encode(opts, infos)
+    encode(opts, infos, &chapters)
 }
 
-fn encode(opts: &Options, infos: &[InputInfo]) -> Result<Report> {
+fn encode(opts: &Options, infos: &[InputInfo], chapters: &[DayChapter]) -> Result<Report> {
     let started = Instant::now();
 
     let fps = match opts.fps {
@@ -64,11 +71,21 @@ fn encode(opts: &Options, infos: &[InputInfo]) -> Result<Report> {
         None => infos[0].video.fps,
     };
     let time_base = Rational::new(fps.denominator(), fps.numerator());
+    let reference = canvas::choose_reference(infos);
     let canvas = canvas::choose_canvas(infos, opts.width, opts.height)?;
+    let output_color = with_fallback(infos[reference].video.color, canvas.width, canvas.height);
     let temp = temp_output(&opts.output)?;
 
     let result = (|| -> Result<(State, u64)> {
-        let mut state = build_output(opts, &temp, canvas, fps, time_base)?;
+        let mut state = build_output(
+            opts,
+            &temp,
+            canvas,
+            fps,
+            time_base,
+            output_color,
+            chapters,
+        )?;
         let mut frames = 0u64;
         for (index, info) in infos.iter().enumerate() {
             process_clip(info, &mut state, opts.threads)?;
@@ -111,6 +128,7 @@ fn encode(opts: &Options, infos: &[InputInfo]) -> Result<Report> {
 
     Ok(Report {
         frames,
+        chapters: chapters.len(),
         elapsed: started.elapsed(),
         decode: state.timings.decode,
         scale: state.timings.scale,
@@ -141,6 +159,7 @@ struct State {
     time_base: Rational,
     audio_time_base: Rational,
     canvas: Size,
+    output_color: ColorInfo,
     canvas_frame: frame::Video,
     next_video_pts: i64,
     next_audio_samples: i64,
@@ -181,6 +200,8 @@ fn build_output(
     canvas: Size,
     fps: Rational,
     time_base: Rational,
+    output_color: ColorInfo,
+    chapters: &[DayChapter],
 ) -> Result<State> {
     let mut octx = format::output(temp.as_path())
         .with_context(|| format!("creating {}", temp.as_path().display()))?;
@@ -188,7 +209,15 @@ fn build_output(
     let encoder_name = choose_encoder(&opts.encoder)?;
     let codec = encoder::find_by_name(encoder_name)
         .ok_or_else(|| anyhow!("encoder {encoder_name} is not available"))?;
-    let video_encoder = build_video_encoder(codec, encoder_name, canvas, fps, time_base, opts)?;
+    let video_encoder = build_video_encoder(
+        codec,
+        encoder_name,
+        canvas,
+        fps,
+        time_base,
+        output_color,
+        opts,
+    )?;
     let video_index;
     {
         let mut stream = octx.add_stream(codec).context("adding video stream")?;
@@ -232,13 +261,11 @@ fn build_output(
         .unwrap_or(1024)
         .max(1);
 
+    chapters::write_chapters(&mut octx, chapters)?;
     octx.write_header().context("writing output header")?;
 
     let mut canvas_frame = frame::Video::new(Pixel::YUV420P, canvas.width, canvas.height);
-    for plane in 0..3 {
-        let length = canvas_frame.stride(plane) * canvas_frame.plane_height(plane) as usize;
-        canvas_frame.data_mut(plane)[..length].fill(if plane == 0 { 16 } else { 128 });
-    }
+    clear_canvas(&mut canvas_frame, output_color)?;
 
     Ok(State {
         encoder_name,
@@ -250,6 +277,7 @@ fn build_output(
         time_base,
         audio_time_base,
         canvas,
+        output_color,
         canvas_frame,
         next_video_pts: 0,
         next_audio_samples: 0,
@@ -296,6 +324,7 @@ fn build_video_encoder(
     canvas: Size,
     fps: Rational,
     time_base: Rational,
+    color_info: ColorInfo,
     opts: &Options,
 ) -> Result<VideoEncoder> {
     let mut video = CodecContext::new_with_codec(codec).encoder().video()?;
@@ -307,10 +336,10 @@ fn build_video_encoder(
     video.set_max_b_frames(0);
     video.set_gop(gop_size(fps));
     video.set_aspect_ratio(Rational::new(1, 1));
-    video.set_colorspace(color::Space::BT709);
-    video.set_color_range(color::Range::MPEG);
-    video.set_color_primaries(color::Primaries::BT709);
-    video.set_color_transfer_characteristic(color::TransferCharacteristic::BT709);
+    video.set_colorspace(color_info.space);
+    video.set_color_range(color_info.range);
+    video.set_color_primaries(color_info.primaries);
+    video.set_color_transfer_characteristic(color_info.transfer);
 
     let mut options = Dictionary::new();
     if name.starts_with("lib") {
@@ -333,6 +362,150 @@ fn build_video_encoder(
 fn gop_size(fps: Rational) -> u32 {
     let fps = fps.numerator() as f64 / fps.denominator() as f64;
     (fps * 2.0).round().clamp(1.0, 600.0) as u32
+}
+
+/// Fill in FFmpeg's "unspecified" tags with sane SDR defaults so the output is
+/// not tagged BT.709 while still carrying BT.2020 pixels (or vice versa).
+fn with_fallback(color_info: ColorInfo, width: u32, height: u32) -> ColorInfo {
+    let hd = width >= 1280 || height >= 720;
+    ColorInfo {
+        space: if color_info.space == color::Space::Unspecified {
+            if hd {
+                color::Space::BT709
+            } else {
+                color::Space::BT470BG
+            }
+        } else {
+            color_info.space
+        },
+        range: if color_info.range == color::Range::Unspecified {
+            color::Range::MPEG
+        } else {
+            color_info.range
+        },
+        primaries: if color_info.primaries == color::Primaries::Unspecified {
+            color::Primaries::BT709
+        } else {
+            color_info.primaries
+        },
+        transfer: if color_info.transfer == color::TransferCharacteristic::Unspecified {
+            color::TransferCharacteristic::BT709
+        } else {
+            color_info.transfer
+        },
+    }
+}
+
+fn set_frame_color(frame: &mut frame::Video, color_info: ColorInfo) {
+    frame.set_color_space(color_info.space);
+    frame.set_color_range(color_info.range);
+    frame.set_color_primaries(color_info.primaries);
+    frame.set_color_transfer_characteristic(color_info.transfer);
+}
+
+/// Reset the reused canvas so letterbox/pillarbox bars never retain pixels
+/// from the previous clip. Called once per clip, before its first frame.
+fn clear_canvas(frame: &mut frame::Video, color_info: ColorInfo) -> Result<()> {
+    unsafe {
+        if ffi::av_frame_make_writable(frame.as_mut_ptr()) < 0 {
+            bail!("could not make canvas frame writable");
+        }
+    }
+    let black = if color_info.range == color::Range::JPEG {
+        0
+    } else {
+        16
+    };
+    for plane in 0..3 {
+        let length = frame.stride(plane) * frame.plane_height(plane) as usize;
+        frame.data_mut(plane)[..length].fill(if plane == 0 { black } else { 128 });
+    }
+    set_frame_color(frame, color_info);
+    Ok(())
+}
+
+/// Prefer per-frame metadata from the decoder, falling back to probe metadata.
+fn source_color(
+    frame: &frame::Video,
+    probed: ColorInfo,
+    width: u32,
+    height: u32,
+) -> ColorInfo {
+    let mut probed = probed;
+    if frame.format() == Pixel::YUVJ420P {
+        probed.range = color::Range::JPEG;
+    }
+    with_fallback(
+        ColorInfo {
+            space: if frame.color_space() == color::Space::Unspecified {
+                probed.space
+            } else {
+                frame.color_space()
+            },
+            range: if frame.color_range() == color::Range::Unspecified {
+                probed.range
+            } else {
+                frame.color_range()
+            },
+            primaries: if frame.color_primaries() == color::Primaries::Unspecified {
+                probed.primaries
+            } else {
+                frame.color_primaries()
+            },
+            transfer: if frame.color_transfer_characteristic()
+                == color::TransferCharacteristic::Unspecified
+            {
+                probed.transfer
+            } else {
+                frame.color_transfer_characteristic()
+            },
+        },
+        width,
+        height,
+    )
+}
+
+/// Make swscale convert between source and project colour matrices/ranges.
+fn configure_scaler(
+    context: &mut scaling::Context,
+    source: ColorInfo,
+    destination: ColorInfo,
+) -> Result<()> {
+    unsafe {
+        let inverse = coefficients(source.space);
+        let forward = coefficients(destination.space);
+        if inverse.is_null() || forward.is_null() {
+            bail!("this ffmpeg build has no colour conversion coefficients");
+        }
+        const NEUTRAL: i32 = 1 << 16;
+        let result = ffi::sws_setColorspaceDetails(
+            context.as_mut_ptr(),
+            inverse,
+            range_flag(source.range),
+            forward,
+            range_flag(destination.range),
+            NEUTRAL,
+            NEUTRAL,
+            NEUTRAL,
+        );
+        if result < 0 {
+            bail!("could not configure colour conversion ({result})");
+        }
+    }
+    Ok(())
+}
+
+fn coefficients(space: color::Space) -> *const i32 {
+    let mut space = space;
+    if space == color::Space::Unspecified || space == color::Space::BT2020CL {
+        space = color::Space::BT709;
+    }
+    let raw: ffi::AVColorSpace = space.into();
+    unsafe { ffi::sws_getCoefficients(raw as i32) }
+}
+
+fn range_flag(range: color::Range) -> i32 {
+    i32::from(range == color::Range::JPEG)
 }
 
 // -------------------------------------------------------------------- clips
@@ -367,11 +540,13 @@ fn process_clip(info: &InputInfo, state: &mut State, threads: usize) -> Result<(
     };
 
     let mut decoded_video = frame::Video::empty();
+    clear_canvas(&mut state.canvas_frame, state.output_color)?;
     let mut clip_video = ClipVideo::new(
         &info.video,
         state.canvas,
         state.time_base,
         state.next_video_pts,
+        state.output_color,
     )?;
     let mut clip_audio = audio_decoder
         .as_mut()
@@ -472,6 +647,8 @@ struct ClipVideo {
     clip_start: i64,
     in_time_base: Rational,
     out_time_base: Rational,
+    source_color: ColorInfo,
+    output_color: ColorInfo,
     first_pts: Option<i64>,
     frame_number: i64,
     format_scaler: Option<scaling::Context>,
@@ -483,7 +660,13 @@ struct ClipVideo {
 }
 
 impl ClipVideo {
-    fn new(video: &VideoInfo, canvas: Size, out_time_base: Rational, clip_start: i64) -> Result<Self> {
+    fn new(
+        video: &VideoInfo,
+        canvas: Size,
+        out_time_base: Rational,
+        clip_start: i64,
+        output_color: ColorInfo,
+    ) -> Result<Self> {
         let dar = video.display_width as f64 / video.display_height as f64;
         Ok(Self {
             rotation: video.rotation,
@@ -491,6 +674,8 @@ impl ClipVideo {
             clip_start,
             in_time_base: video.time_base,
             out_time_base,
+            source_color: video.color,
+            output_color,
             first_pts: None,
             frame_number: 0,
             format_scaler: None,
@@ -536,23 +721,24 @@ impl ClipVideo {
         timings: &mut Timings,
     ) -> Result<()> {
         let source_format = decoded.format();
+        let decoded_color = source_color(decoded, self.source_color, decoded.width(), decoded.height());
         let normalized = match source_format {
             Pixel::YUV420P | Pixel::YUVJ420P => decoded,
             _ => {
                 let key = Some((source_format, decoded.width(), decoded.height()));
                 if self.format_key != key {
-                    self.format_scaler = Some(
-                        scaling::Context::get(
-                            source_format,
-                            decoded.width(),
-                            decoded.height(),
-                            Pixel::YUV420P,
-                            decoded.width(),
-                            decoded.height(),
-                            scaling::Flags::FAST_BILINEAR,
-                        )
-                        .context("creating format converter")?,
-                    );
+                    let mut scaler = scaling::Context::get(
+                        source_format,
+                        decoded.width(),
+                        decoded.height(),
+                        Pixel::YUV420P,
+                        decoded.width(),
+                        decoded.height(),
+                        scaling::Flags::BICUBIC | scaling::Flags::ACCURATE_RND,
+                    )
+                    .context("creating format converter")?;
+                    configure_scaler(&mut scaler, decoded_color, decoded_color)?;
+                    self.format_scaler = Some(scaler);
                     self.format_key = key;
                 }
                 let now = Instant::now();
@@ -571,18 +757,19 @@ impl ClipVideo {
 
         let key = Some((work.format(), work.width(), work.height()));
         if self.fit_key != key {
-            self.fit_scaler = Some(
-                scaling::Context::get(
-                    work.format(),
-                    work.width(),
-                    work.height(),
-                    Pixel::YUV420P,
-                    self.rect.width,
-                    self.rect.height,
-                    scaling::Flags::FAST_BILINEAR,
-                )
-                .context("creating scaler")?,
-            );
+            let mut scaler = scaling::Context::get(
+                work.format(),
+                work.width(),
+                work.height(),
+                Pixel::YUV420P,
+                self.rect.width,
+                self.rect.height,
+                scaling::Flags::LANCZOS | scaling::Flags::ACCURATE_RND,
+            )
+            .context("creating scaler")?;
+            let work_color = source_color(work, self.source_color, work.width(), work.height());
+            configure_scaler(&mut scaler, work_color, self.output_color)?;
+            self.fit_scaler = Some(scaler);
             self.fit_key = key;
         }
         let now = Instant::now();
@@ -591,6 +778,7 @@ impl ClipVideo {
             .unwrap()
             .run(work, &mut self.scaled)
             .context("scaling frame to canvas")?;
+        set_frame_color(&mut self.scaled, self.output_color);
         timings.scale += now.elapsed();
 
         unsafe {
@@ -808,4 +996,32 @@ fn rescale(ticks: i64, from: Rational, to: Rational) -> i64 {
         return ticks;
     }
     unsafe { ffi::av_rescale_q(ticks, from.into(), to.into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_canvas_resets_luma_and_chroma() {
+        let color_info = ColorInfo {
+            space: color::Space::BT709,
+            range: color::Range::MPEG,
+            primaries: color::Primaries::BT709,
+            transfer: color::TransferCharacteristic::BT709,
+        };
+        let mut canvas = frame::Video::new(Pixel::YUV420P, 16, 16);
+        for plane in 0..3 {
+            canvas.data_mut(plane).fill(200);
+        }
+
+        clear_canvas(&mut canvas, color_info).unwrap();
+
+        for plane in 0..3 {
+            let used = canvas.stride(plane) * canvas.plane_height(plane) as usize;
+            let expected = if plane == 0 { 16 } else { 128 };
+            assert!(canvas.data(plane)[..used].iter().all(|&value| value == expected));
+        }
+        assert_eq!(canvas.color_range(), color::Range::MPEG);
+    }
 }

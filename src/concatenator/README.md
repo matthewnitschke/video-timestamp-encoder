@@ -31,6 +31,9 @@ video-concat -o trip.mp4 --width 1920 --height 1080 --fps 30000/1001 \
 
 # Force a full re-encode / inspect where the time goes
 video-concat --no-remux --benchmark -y -o out.mp4 a.mp4 b.mp4
+
+# Add one chapter per day (filenames must contain YYYY-MM-DD)
+video-concat --chapters -o out.mp4 2025-06-12_*.mp4 2025-03-15_*.mp4
 ```
 
 Every positional argument is an input. There is no positional output argument,
@@ -38,12 +41,19 @@ so even an output named `*.mp4` cannot be mistaken for a clip.
 
 ## How clips are fitted
 
-- **Canvas:** the first clip sets the orientation (landscape or portrait), like
-  choosing a project format in iMovie. The resolution is the largest size among
-  clips of that orientation, so clips are never scaled up.
+- **Canvas:** the largest clip sets the project resolution and orientation,
+  regardless of input order. Landscape wins a resolution tie, so a mixed set
+  containing 1080x1920 and 1920x1080 clips renders as 1920x1080. `--width` or
+  `--height` still overrides the size while preserving the project aspect.
 - **Fit:** each clip is scaled to fit inside the canvas, centred, with black
-  bars. Nothing is cropped. Offsets and scaled dimensions are rounded to even
-  pixels for 4:2:0 chroma.
+  bars. Nothing is cropped. The canvas is cleared at every clip boundary, so
+  bars never retain pixels from the previous clip. Offsets and scaled
+  dimensions are rounded to even pixels for 4:2:0 chroma. Scaling uses Lanczos
+  with accurate rounding.
+- **Colour:** the project inherits the reference clip's colour space, range,
+  primaries and transfer (including BT.2020/HLG phone footage), and swscale
+  converts other clips into it. SDR clips are never retagged as a different
+  matrix.
 - **Rotation:** phone display matrices are applied before fitting; the output
   has no rotation metadata.
 - **Frame rate:** the first clip's rate is used by default. Frames are
@@ -52,6 +62,16 @@ so even an output named `*.mp4` cannot be mistaken for a clip.
   as AAC. Missing audio becomes silence instead of shifting later clips.
 - **Metadata:** deliberately not copied, so stale rotation/duration tags from
   one clip cannot affect the whole timeline.
+
+## Day chapters
+
+`--chapters` is opt-in. It reads `YYYY-MM-DD` from each input filename and adds
+one MP4 chapter per consecutive run of clips from the same day, titled `Jun
+12th`, `Mar 15th`, and so on. Inputs should be supplied in playback order; a
+day that reappears later gets another marker rather than a chapter that spans
+unrelated clips. If a filename has no valid date, or a clip has no duration,
+the run fails instead of silently producing a wrong timeline. Both the remux
+and re-encode paths support chapters.
 
 ## Speed
 
@@ -63,8 +83,11 @@ Two paths, chosen automatically:
    typically 100×+ faster and lossless. `--no-remux` disables it.
 2. **Single encode pass.** Otherwise one decoder feeds one encoder; there is
    no per-clip intermediate file. The canvas frame is reused, swscale contexts
-   are cached per clip, and decoding uses frame threading. Encoding dominates
-   runtime (typically >90%), so `-preset` and `-e` are the main speed levers:
+   are cached per clip, and decoding uses frame threading. CRF 16 plus Lanczos
+   keeps re-encoded clips close to their source quality; `--crf 14` is a good
+   near-transparent choice if file size is not a concern. With Lanczos scaling,
+   scale and encode are roughly half of runtime each; `-preset` and `-e` are
+   still the main speed levers:
 
    ```sh
    video-concat -e libx264 --preset ultrafast --crf 20 -o fast.mp4 *.mp4
@@ -84,8 +107,9 @@ the rest is decode and encode.
 | `-r, --fps <RATE>` | first clip | Output frame rate (`30`, `29.97`, `30000/1001`) |
 | `--no-audio` | off | Drop audio instead of concatenating it |
 | `--no-remux` | off | Force the full re-encode path |
+| `--chapters` | off | Add one chapter per day from `YYYY-MM-DD` filenames |
 | `-e, --encoder <NAME>` | `auto` | `auto` (= `libx264`, hardware fallback), `videotoolbox`, `nvenc`, `qsv`, or any ffmpeg encoder |
-| `--crf <F>` | `18` | Quality for software encoders |
+| `--crf <F>` | `16` | Quality for software encoders |
 | `--preset <NAME>` | `veryfast` | x264 preset |
 | `--bitrate <RATE>` | derived | Hardware/video bitrate, e.g. `12M`, `8000k` |
 | `--bpp <F>` | `0.20` | Bits per pixel for the derived bitrate |

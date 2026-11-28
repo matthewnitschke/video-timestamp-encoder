@@ -13,6 +13,7 @@ use ffmpeg::codec::context::Context as CodecContext;
 use ffmpeg::format::Pixel;
 use ffmpeg::{codec, format, media, Dictionary};
 
+use crate::chapters::{self, DayChapter};
 use crate::cli::Options;
 use crate::paths::{temp_concat_list, temp_output, TempPath};
 use crate::probe::InputInfo;
@@ -76,7 +77,7 @@ pub fn can_remux(infos: &[InputInfo], opts: &Options) -> bool {
     true
 }
 
-pub fn run(infos: &[InputInfo], opts: &Options) -> Result<Report> {
+pub fn run(infos: &[InputInfo], opts: &Options, chapters: &[DayChapter]) -> Result<Report> {
     let started = Instant::now();
     let temp = temp_output(&opts.output)?;
     let list = write_list(infos, &opts.output)?;
@@ -123,6 +124,7 @@ pub fn run(infos: &[InputInfo], opts: &Options) -> Result<Report> {
             mapping[stream.index()] = Some(out.index());
         }
 
+        chapters::write_chapters(&mut octx, chapters)?;
         octx.write_header().context("writing output header")?;
 
         let mut last_dts = vec![None; ictx.streams().count()];
@@ -178,7 +180,7 @@ pub fn run(infos: &[InputInfo], opts: &Options) -> Result<Report> {
     };
     drop(list);
 
-    finalize(infos, temp, opts, started, packets)
+    finalize(infos, temp, opts, started, packets, chapters.len())
 }
 
 pub(crate) fn finalize(
@@ -187,12 +189,14 @@ pub(crate) fn finalize(
     opts: &Options,
     started: Instant,
     frames: u64,
+    chapter_count: usize,
 ) -> Result<Report> {
     fs::rename(temp.as_path(), &opts.output)
         .with_context(|| format!("moving output to {}", opts.output.display()))?;
 
     Ok(Report {
         frames,
+        chapters: chapter_count,
         elapsed: started.elapsed(),
         decode: Default::default(),
         scale: Default::default(),

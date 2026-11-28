@@ -5,6 +5,7 @@ use ffmpeg::Rational;
 #[derive(Clone, Debug)]
 pub struct Report {
     pub frames: u64,
+    pub chapters: usize,
     pub elapsed: Duration,
     pub decode: Duration,
     pub scale: Duration,
