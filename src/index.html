@@ -13,19 +13,27 @@
   <h1>Video queue</h1>
   <pre id="status">Connecting…</pre>
   <button id="process">Process</button>
+  <button id="concatenate">Concatenate</button>
   <script>
     const status = document.getElementById('status')
     const processButton = document.getElementById('process')
+    const concatenateButton = document.getElementById('concatenate')
     const source = new EventSource('/')
+    let concatenatePending = false
 
     source.addEventListener('status', (event) => {
       const update = JSON.parse(event.data)
       const runtime = update.runtime ? ' ' + update.runtime : ''
       const item = update.currentItem ? ' — ' + update.currentItem : ''
+      const concatenateRuntime = update.concatenationRuntime ? ' ' + update.concatenationRuntime : ''
+      const concatenationYear = update.concatenationYear ? ' — ' + update.concatenationYear : ''
 
       status.textContent = [
         'Queue size: ' + update.queueSize,
-        update.processingItem ? 'Processing:' + runtime + item : 'Processing: none'
+        update.processingItem ? 'Processing:' + runtime + item : 'Processing: none',
+        update.concatenating || concatenatePending
+          ? 'Concatenating:' + concatenateRuntime + concatenationYear
+          : 'Concatenating: none'
       ].join('\n')
 
       const isProcessing = !!update.processingItem;
@@ -36,6 +44,10 @@
         processButton.disabled = false
         processButton.textContent = `Process ${update.convertibleFilesCount > 0 ? `(${update.convertibleFilesCount})` : ''}` 
       }
+
+      const isConcatenating = !!update.concatenating || concatenatePending;
+      concatenateButton.textContent = isConcatenating ? 'Concatenating...' : 'Concatenate'
+      concatenateButton.disabled = isConcatenating
     })
 
     source.onerror = () => {
@@ -44,6 +56,14 @@
 
     processButton.addEventListener('click', () => {
       fetch('/process', {method: 'post'})
+    })
+
+    concatenateButton.addEventListener('click', () => {
+      if (concatenatePending) return
+      concatenatePending = true
+      fetch('/concatenate', {method: 'post'}).finally(() => {
+        concatenatePending = false
+      })
     })
   </script>
 </body>

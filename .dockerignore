@@ -1,5 +1,6 @@
 node_modules
 src/rust-overlay/target
+src/concatenator/target
 src/*.mp4
 testdata
 .git

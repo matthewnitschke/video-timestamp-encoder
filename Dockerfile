@@ -28,6 +28,14 @@ RUN find src fonts -type f -exec touch {} + \
   && cargo build --release \
   && ./target/release/video-date-overlay --version | grep -q video-date-overlay
 
+WORKDIR /build-concat
+COPY src/concatenator/Cargo.toml src/concatenator/Cargo.lock ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release && rm -rf src
+COPY src/concatenator ./
+RUN find src -type f -exec touch {} + \
+  && cargo build --release \
+  && ./target/release/video-concat --version | grep -q video-concat
+
 
 FROM node:26-slim
 
@@ -48,8 +56,10 @@ RUN pnpm install --frozen-lockfile
 
 COPY src ./src
 COPY --from=overlay /build/target/release/video-date-overlay /app/bin/video-date-overlay
-# src/ can be bind-mounted during development, so point at the image's binary.
+COPY --from=overlay /build-concat/target/release/video-concat /app/bin/video-concat
+# src/ can be bind-mounted during development, so point at the image's binaries.
 ENV RUST_OVERLAY=/app/bin/video-date-overlay
+ENV VIDEO_CONCAT=/app/bin/video-concat
 
 ENV NODE_ENV=production
 ENV PORT=3000

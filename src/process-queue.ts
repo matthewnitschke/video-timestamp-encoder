@@ -24,7 +24,10 @@ export class ProcessQueue<T> {
 
   readonly errors: unknown[] = []
 
-  constructor(private readonly process: (item: T) => Promise<void>) {
+  private readonly process: (item: T) => Promise<void>
+
+  constructor(process: (item: T) => Promise<void>) {
+    this.process = process
     void this.worker()
   }
 
@@ -89,7 +92,11 @@ export class ProcessQueue<T> {
 
     this.wakeWorker()
 
-    return Promise.all(promises) as unknown as Promise<void>;
+    // Fire-and-forget callers don't have to catch this aggregate, but callers
+    // that do await it still see the error.
+    const completed = Promise.all(promises) as unknown as Promise<void>
+    void completed.catch(() => {})
+    return completed
   }
 
   /**

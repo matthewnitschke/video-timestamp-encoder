@@ -112,6 +112,7 @@ async function getCreationTime(filePath: string): Promise<string> {
   return `${parseInt(month)}/${parseInt(day)}/${parseInt(year)}`
 }
 
+/** True when a file already carries an overlay, including concatenated files. */
 export async function hasBurnedOverlay(filePath: string): Promise<boolean> {
   try {
     const stdout = await run(FFPROBE, [
@@ -123,8 +124,8 @@ export async function hasBurnedOverlay(filePath: string): Promise<boolean> {
       filePath,
     ])
 
-    let val = JSON.parse(stdout)?.format?.tags?.['burned']
-    return val === '1'
+    const tags = JSON.parse(stdout)?.format?.tags ?? {}
+    return tags['burned'] === '1' || tags['overlayed'] === '1'
   } catch {
     return false
   }

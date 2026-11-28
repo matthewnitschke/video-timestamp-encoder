@@ -7,6 +7,7 @@ import { streamSSE } from 'hono/streaming';
 import { burnOverlayRust, hasBurnedOverlay } from './burn-overlay.ts';
 import { ProcessQueue } from './process-queue.ts';
 import { ConvertibleFilesMonitor } from './convertable-files-monitor.ts';
+import { concatenateYear, findOverlaidYears } from './concatenate.ts';
 
 
 const DIR = process.env.MEDIA_DIR
@@ -17,6 +18,9 @@ const processQueue = new ProcessQueue<string>(
     let newFile = await convertToMp4(file);
     await burnOverlayRust(newFile);
   }
+)
+const concatenationQueue = new ProcessQueue<string>(
+  (year) => concatenateYear(DIR, year),
 )
 const convertibleFilesMonitor = new ConvertibleFilesMonitor(DIR);
 
@@ -56,6 +60,12 @@ app.post('/process', async (c) => {
   return c.text('ok');
 })
 
+app.post('/concatenate', async (c) => {
+  concatenationQueue.add(...await findOverlaidYears(DIR))
+
+  return c.text('ok');
+})
+
 function formatTime(duration: Temporal.Duration | undefined) {
   if (!duration) return '';
 
@@ -74,13 +84,16 @@ function buildStatus() {
     processingItem: processQueue.processing,
     currentItem: currentItem ? path.basename(currentItem) : undefined,
     runtime: formatTime(processQueue.currentRuntime) || undefined,
+    concatenating: concatenationQueue.processing,
+    concatenationYear: concatenationQueue.currentItem,
+    concatenationRuntime: formatTime(concatenationQueue.currentRuntime) || undefined,
     convertibleFilesCount: convertibleFilesMonitor.files.size,
   }
 }
 
 serve({
   fetch: app.fetch,
-  port: 3000
+  port: Number(process.env.PORT ?? 3000)
 }, (info) => {
   console.log(`Server is running on http://localhost:${info.port}`)
 })

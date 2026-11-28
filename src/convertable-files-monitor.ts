@@ -6,7 +6,10 @@ import { hasBurnedOverlay } from "./burn-overlay.ts";
 export class ConvertibleFilesMonitor {
   files: Set<string> = new Set()
 
-  constructor(private dir: string) {
+  private dir: string
+
+  constructor(dir: string) {
+    this.dir = dir
     fs.watch(this.dir, {recursive: true}, () => {
       this.analyze()
     })
