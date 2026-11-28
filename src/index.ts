@@ -13,11 +13,14 @@ import { concatenateYear, findOverlaidYears } from './concatenate.ts';
 const DIR = process.env.MEDIA_DIR
 if (!DIR) throw Error('Missing MEDIA_DIR env var')
 
+const PARALLEL_JOBS = Number(process.env.PARALLEL_JOBS || 1)
+
 const processQueue = new ProcessQueue<string>(
   async (file) => {
     let newFile = await convertToMp4(file);
     await burnOverlayRust(newFile);
-  }
+  },
+  PARALLEL_JOBS,
 )
 const concatenationQueue = new ProcessQueue<string>(
   (year) => concatenateYear(DIR, year),

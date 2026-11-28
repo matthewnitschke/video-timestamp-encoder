@@ -591,6 +591,9 @@ fn build_encoder(
     if software {
         options.set("preset", &opts.preset);
         options.set("crf", &format!("{}", opts.crf));
+        if opts.encoder_threads > 0 {
+            options.set("threads", &opts.encoder_threads.to_string());
+        }
     } else {
         let bitrate = opts
             .bitrate

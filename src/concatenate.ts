@@ -13,6 +13,27 @@ const VIDEO_CONCAT =
   process.env.VIDEO_CONCAT ?? path.join(CONCAT_DIR, 'target', 'release', 'video-concat')
 
 const DATED_FILE = /(^|\D)(\d{4})-(\d{2})-(\d{2})/
+const PROBE_CONCURRENCY = 8
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = next++
+      if (index >= items.length) return
+      results[index] = await fn(items[index]!)
+    }
+  })
+
+  await Promise.all(workers)
+  return results
+}
 
 /** Years with at least one already-overlaid clip, in chronological order. */
 export async function findOverlaidYears(dir: string): Promise<string[]> {
@@ -108,13 +129,11 @@ async function findOverlaidClips(dir: string): Promise<Map<string, string[]>> {
   }
 
   const byYear = new Map<string, string[]>()
-  const results = await Promise.all(
-    candidates.map(async ({ year, file }) => ({
-      year,
-      file,
-      overlaid: await hasBurnedOverlay(file),
-    })),
-  )
+  const results = await mapWithConcurrency(candidates, PROBE_CONCURRENCY, async ({ year, file }) => ({
+    year,
+    file,
+    overlaid: await hasBurnedOverlay(file),
+  }))
 
   for (const { year, file, overlaid } of results) {
     if (!overlaid) continue

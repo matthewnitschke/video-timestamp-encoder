@@ -83,6 +83,7 @@ scales with the frame diagonal instead of being a fixed pixel size.
 | `--bitrate <RATE>` | derived | Hardware bitrate, e.g. `12M`, `8000k` |
 | `--bpp <F>` | `0.20` | Bits per pixel for the derived hardware bitrate |
 | `--threads <N>` | `0` | Decoder threads; `0` lets ffmpeg pick one per core |
+| `--encoder-threads <N>` | `0` | x264 threads; `0` lets x264 pick one per core |
 | `--no-metadata` | off | Do not copy metadata, do not tag `burned=1` |
 | `-q, --quiet` | off | Suppress progress output |
 | `--benchmark` | off | Per-stage timings |

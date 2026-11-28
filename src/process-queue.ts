@@ -10,25 +10,28 @@ type ActiveItem<T> = {
 }
 
 /**
- * FIFO queue with a single long-lived worker: the first item added is the
- * first one processed. The worker stays alive for the lifetime of the queue
- * and parks on a promise signal when there is no work, so it neither polls
- * nor blocks Node's event loop.
+ * FIFO queue with a fixed number of long-lived workers: the first item added
+ * is the first one picked up. Workers stay alive for the lifetime of the queue
+ * and park on a promise signal when there is no work, so they neither poll nor
+ * block Node's event loop.
  */
 export class ProcessQueue<T> {
   private readonly queue: QueueEntry<T>[] = []
   private readonly idleWaiters: Array<() => void> = []
-  private wake: (() => void) | undefined
-  private active: ActiveItem<T> | undefined
+  private readonly wakeWaiters: Array<() => void> = []
+  private readonly active: ActiveItem<T>[] = []
   private stopped = false
 
   readonly errors: unknown[] = []
 
   private readonly process: (item: T) => Promise<void>
 
-  constructor(process: (item: T) => Promise<void>) {
+  constructor(process: (item: T) => Promise<void>, concurrency = 1) {
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new Error('concurrency must be a positive integer')
+    }
     this.process = process
-    void this.worker()
+    for (let i = 0; i < concurrency; i++) void this.worker()
   }
 
   get size(): number {
@@ -36,22 +39,22 @@ export class ProcessQueue<T> {
   }
 
   get processing(): boolean {
-    return this.active !== undefined
+    return this.active.length > 0
   }
 
-  /** The item currently being processed, if any. */
+  /** The first item currently being processed, if any. */
   get currentItem(): T | undefined {
-    return this.active?.item
+    return this.active[0]?.item
   }
 
-  /** When the current item started processing, if any. */
+  /** When the first active item started processing, if any. */
   get startedAt(): Temporal.Instant | undefined {
-    return this.active?.startedAt
+    return this.active[0]?.startedAt
   }
 
-  /** How long the current item has been processing, if any. */
+  /** How long the first active item has been processing, if any. */
   get runtime(): Temporal.Duration | undefined {
-    const startedAt = this.active?.startedAt
+    const startedAt = this.active[0]?.startedAt
     return startedAt ? Temporal.Now.instant().since(startedAt) : undefined
   }
 
@@ -76,21 +79,21 @@ export class ProcessQueue<T> {
     for (let item of items) {
       let resolve!: () => void
       let reject!: (reason: unknown) => void
-  
+
       const completed = new Promise<void>((res, rej) => {
         resolve = res
         reject = rej
       })
-  
+
       // Mark the promise handled so fire-and-forget callers don't produce an
       // unhandled rejection; awaiting callers still receive the error.
       void completed.catch(() => {})
-  
+
       this.queue.push({ item, resolve, reject })
-      promises.push(completed);
+      promises.push(completed)
     }
 
-    this.wakeWorker()
+    this.wakeWorkers()
 
     // Fire-and-forget callers don't have to catch this aggregate, but callers
     // that do await it still see the error.
@@ -103,7 +106,7 @@ export class ProcessQueue<T> {
    * Resolves once the queue has drained. Returns immediately if idle.
    */
   onIdle(): Promise<void> {
-    if (!this.active && this.queue.length === 0) {
+    if (this.active.length === 0 && this.queue.length === 0) {
       return Promise.resolve()
     }
 
@@ -112,7 +115,7 @@ export class ProcessQueue<T> {
     })
   }
 
-  /** Stops the worker and rejects anything still waiting in the queue. */
+  /** Stops the workers and rejects anything still waiting in the queue. */
   stop(): void {
     if (this.stopped) return
 
@@ -125,7 +128,7 @@ export class ProcessQueue<T> {
     }
 
     this.flushIdleWaiters()
-    this.wakeWorker()
+    this.wakeWorkers()
   }
 
   private async worker(): Promise<void> {
@@ -137,10 +140,11 @@ export class ProcessQueue<T> {
         continue
       }
 
-      this.active = {
+      const active: ActiveItem<T> = {
         item: entry.item,
         startedAt: Temporal.Now.instant(),
       }
+      this.active.push(active)
 
       try {
         await this.process(entry.item)
@@ -149,10 +153,11 @@ export class ProcessQueue<T> {
         this.errors.push(error)
         entry.reject(error)
       } finally {
-        this.active = undefined
+        const index = this.active.indexOf(active)
+        if (index !== -1) this.active.splice(index, 1)
       }
 
-      if (this.queue.length === 0) this.flushIdleWaiters()
+      if (this.queue.length === 0 && this.active.length === 0) this.flushIdleWaiters()
     }
 
     this.flushIdleWaiters()
@@ -160,14 +165,13 @@ export class ProcessQueue<T> {
 
   private waitForWork(): Promise<void> {
     return new Promise<void>((resolve) => {
-      this.wake = resolve
+      this.wakeWaiters.push(resolve)
     })
   }
 
-  private wakeWorker(): void {
-    const wake = this.wake
-    this.wake = undefined
-    wake?.()
+  private wakeWorkers(): void {
+    const waiters = this.wakeWaiters.splice(0)
+    for (const wake of waiters) wake()
   }
 
   private flushIdleWaiters(): void {

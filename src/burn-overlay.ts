@@ -15,6 +15,32 @@ const OVERLAY_DIR = path.join(import.meta.dirname, 'rust-overlay')
 const RUST_OVERLAY =
   process.env.RUST_OVERLAY ?? path.join(OVERLAY_DIR, 'target', 'release', 'video-date-overlay')
 
+type BurnedCacheEntry = { key: string; value: boolean }
+const burnedCache = new Map<string, BurnedCacheEntry>()
+const BURNED_CACHE_LIMIT = 2048
+
+function fileFingerprint(info: { size: number; mtimeMs: number; ctimeMs: number }): string {
+  return `${info.size}:${info.mtimeMs}:${info.ctimeMs}`
+}
+
+function trimBurnedCache(): void {
+  while (burnedCache.size > BURNED_CACHE_LIMIT) {
+    const oldest = burnedCache.keys().next().value
+    if (oldest === undefined) return
+    burnedCache.delete(oldest)
+  }
+}
+
+async function rememberBurned(filePath: string, value: boolean): Promise<void> {
+  try {
+    const info = await stat(filePath)
+    burnedCache.set(filePath, { key: fileFingerprint(info), value })
+    trimBurnedCache()
+  } catch {
+    // The file may have been removed; there is nothing to cache.
+  }
+}
+
 export async function burnOverlay(
   filePath: string,
 ): Promise<void> {
@@ -72,12 +98,28 @@ export async function burnOverlay(
 
     await rm(filePath)
     await rename(workingPath, filePath)
+    await rememberBurned(filePath, true)
   } catch (error) {
     await rm(workingPath, { force: true }).catch(() => {})
     throw error;
   } finally {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
+}
+
+function overlayArgs(): string[] {
+  const args: string[] = []
+  const add = (name: string, value: string | undefined) => {
+    if (value !== undefined && value !== '') args.push(name, value)
+  }
+
+  add('--encoder', process.env.OVERLAY_ENCODER)
+  add('--preset', process.env.OVERLAY_PRESET)
+  add('--crf', process.env.OVERLAY_CRF)
+  add('--threads', process.env.OVERLAY_THREADS)
+  add('--encoder-threads', process.env.OVERLAY_ENCODER_THREADS)
+  add('--bpp', process.env.OVERLAY_BPP)
+  return args
 }
 
 export async function burnOverlayRust(filePath: string): Promise<void> {
@@ -99,7 +141,8 @@ export async function burnOverlayRust(filePath: string): Promise<void> {
 
   log.info('Burning overlay (rust)', filePath)
 
-  await run(RUST_OVERLAY, ['--in-place', '--quiet', filePath])
+  await run(RUST_OVERLAY, ['--in-place', '--quiet', ...overlayArgs(), filePath])
+  await rememberBurned(filePath, true)
 
   log.info(`Burned overlay: ${file}`)
 }
@@ -114,6 +157,29 @@ async function getCreationTime(filePath: string): Promise<string> {
 
 /** True when a file already carries an overlay, including concatenated files. */
 export async function hasBurnedOverlay(filePath: string): Promise<boolean> {
+  let info
+  try {
+    info = await stat(filePath)
+  } catch {
+    return false
+  }
+
+  const key = fileFingerprint(info)
+  const cached = burnedCache.get(filePath)
+  if (cached?.key === key) {
+    // Refresh insertion order so trimming evicts the least recently seen entry.
+    burnedCache.delete(filePath)
+    burnedCache.set(filePath, cached)
+    return cached.value
+  }
+
+  const value = await probeBurnedOverlay(filePath)
+  burnedCache.set(filePath, { key, value })
+  trimBurnedCache()
+  return value
+}
+
+async function probeBurnedOverlay(filePath: string): Promise<boolean> {
   try {
     const stdout = await run(FFPROBE, [
       '-v',

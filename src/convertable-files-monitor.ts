@@ -3,21 +3,46 @@ import { readdir } from "fs/promises";
 import path from 'path';
 import { hasBurnedOverlay } from "./burn-overlay.ts";
 
+const ANALYZE_DEBOUNCE_MS = 1500
+
 export class ConvertibleFilesMonitor {
   files: Set<string> = new Set()
 
   private dir: string
+  private analyzeTimer: NodeJS.Timeout | undefined
+  private analyzing = false
+  private analyzeQueued = false
 
   constructor(dir: string) {
     this.dir = dir
-    fs.watch(this.dir, {recursive: true}, () => {
-      this.analyze()
-    })
-    this.analyze();
+    fs.watch(this.dir, { recursive: true }, () => this.scheduleAnalyze())
+    void this.analyze()
   }
 
-  private async analyze() {
-    this.files = await this.getConvertibleFiles()
+  private scheduleAnalyze(): void {
+    if (this.analyzeTimer) clearTimeout(this.analyzeTimer)
+    this.analyzeTimer = setTimeout(() => {
+      this.analyzeTimer = undefined
+      void this.analyze()
+    }, ANALYZE_DEBOUNCE_MS)
+  }
+
+  private async analyze(): Promise<void> {
+    if (this.analyzing) {
+      this.analyzeQueued = true
+      return
+    }
+
+    this.analyzing = true
+    try {
+      this.files = await this.getConvertibleFiles()
+    } finally {
+      this.analyzing = false
+      if (this.analyzeQueued) {
+        this.analyzeQueued = false
+        void this.analyze()
+      }
+    }
   }
 
   private async getConvertibleFiles(): Promise<Set<string>> {

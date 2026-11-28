@@ -37,6 +37,8 @@ ENCODING:
                                 [default: 0.20]
         --threads <N>           Decoder threads, 0 = let ffmpeg decide
                                 [default: 0]
+        --encoder-threads <N>   x264 encoder threads, 0 = let x264 decide
+                                [default: 0]
 
 OUTPUT:
     -o, --output <PATH>         Destination path (same as the OUTPUT argument)
@@ -82,6 +84,7 @@ pub struct Options {
     pub bitrate: Option<u64>,
     pub bpp: f64,
     pub threads: usize,
+    pub encoder_threads: usize,
     pub overwrite: bool,
     pub in_place: bool,
     pub copy_metadata: bool,
@@ -112,6 +115,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
     let mut bitrate = None;
     let mut bpp = 0.20;
     let mut threads = 0usize;
+    let mut encoder_threads = 0usize;
     let mut overwrite = false;
     let mut in_place = false;
     let mut copy_metadata = true;
@@ -172,6 +176,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
                     .parse()
                     .map_err(|_| "--threads: expected a number".to_string())?
             }
+            "--encoder-threads" => {
+                encoder_threads = take_value("--encoder-threads", inline)?
+                    .parse()
+                    .map_err(|_| "--encoder-threads: expected a number".to_string())?
+            }
             "-y" | "--overwrite" => overwrite = true,
             "--in-place" => in_place = true,
             "--no-metadata" => copy_metadata = false,
@@ -210,6 +219,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
     if threads > 256 {
         return Err("--threads must be 256 or less".into());
     }
+    if encoder_threads > 256 {
+        return Err("--encoder-threads must be 256 or less".into());
+    }
     if !(0.0..=51.0).contains(&crf) {
         return Err("--crf must be between 0 and 51".into());
     }
@@ -241,6 +253,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
         bitrate,
         bpp,
         threads,
+        encoder_threads,
         overwrite,
         in_place,
         copy_metadata,
@@ -328,5 +341,17 @@ mod tests {
         let options = options(&["app", "--date=01/21/2025", "--crf=20", "in.mp4"]);
         assert_eq!(options.date.as_deref(), Some("01/21/2025"));
         assert_eq!(options.crf, 20.0);
+    }
+
+    #[test]
+    fn parses_thread_counts() {
+        let options = options(&[
+            "app",
+            "--threads=4",
+            "--encoder-threads=8",
+            "in.mp4",
+        ]);
+        assert_eq!(options.threads, 4);
+        assert_eq!(options.encoder_threads, 8);
     }
 }
