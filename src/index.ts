@@ -16,9 +16,9 @@ if (!DIR) throw Error('Missing MEDIA_DIR env var')
 const PARALLEL_JOBS = Number(process.env.PARALLEL_JOBS || 1)
 
 const processQueue = new ProcessQueue<string>(
-  async (file) => {
-    let newFile = await convertToMp4(file);
-    await burnOverlayRust(newFile);
+  async (file, signal) => {
+    let newFile = await convertToMp4(file, signal);
+    await burnOverlayRust(newFile, signal);
   },
   PARALLEL_JOBS,
 )
@@ -59,6 +59,13 @@ app.get('/', (c) => {
 
 app.post('/process', async (c) => {
   processQueue.add(...convertibleFilesMonitor.files)
+
+  return c.text('ok');
+})
+
+app.post('/stop', async (c) => {
+  processQueue.cancel()
+  await processQueue.onIdle()
 
   return c.text('ok');
 })

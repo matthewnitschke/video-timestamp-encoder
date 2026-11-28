@@ -38,3 +38,9 @@ PARALLEL_JOBS=2 pnpm start
 Keep `PARALLEL_JOBS × threads` near the server's physical core count, and watch
 RAM: 4K encodes with many threads can use over 1 GiB each. `start-docker.sh`
 forwards all of these environment variables into the container.
+
+## Stopping work
+
+`POST /stop` (or the **Stop** button on the status page) aborts the active
+conversion/overlay jobs, drops queued jobs, and removes partial `.in_progress`
+and `.partial` files. The queue can be used again afterwards.

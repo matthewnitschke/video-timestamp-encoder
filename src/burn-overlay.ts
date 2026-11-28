@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Logger } from 'tslog';
@@ -41,8 +41,35 @@ async function rememberBurned(filePath: string, value: boolean): Promise<void> {
   }
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** Remove the Rust binary's `<stem>.<pid>.partial.<ext> temp file after a kill. */
+async function removeOverlayPartials(filePath: string): Promise<void> {
+  const { dir, name, ext } = path.parse(filePath)
+  const extension = ext.replace(/^\./, '')
+  if (!extension) return
+
+  const pattern = new RegExp(
+    `^\\.${escapeRegExp(name)}\\.\\d+\\.partial\\.${escapeRegExp(extension)}$`,
+  )
+
+  try {
+    const entries = await readdir(dir)
+    await Promise.all(
+      entries
+        .filter((entry) => pattern.test(entry))
+        .map((entry) => rm(path.join(dir, entry), { force: true }).catch(() => {})),
+    )
+  } catch {
+    // The directory may be gone already; nothing left to clean up.
+  }
+}
+
 export async function burnOverlay(
   filePath: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!filePath.toLowerCase().endsWith('.mp4')) return;
 
@@ -94,7 +121,7 @@ export async function burnOverlay(
       '-c:a',
       'copy',
       workingPath,
-    ])
+    ], signal)
 
     await rm(filePath)
     await rename(workingPath, filePath)
@@ -122,7 +149,7 @@ function overlayArgs(): string[] {
   return args
 }
 
-export async function burnOverlayRust(filePath: string): Promise<void> {
+export async function burnOverlayRust(filePath: string, signal?: AbortSignal): Promise<void> {
   log.info('burn overlay', filePath)
   if (!filePath.toLowerCase().endsWith('.mp4')) return;
 
@@ -141,8 +168,14 @@ export async function burnOverlayRust(filePath: string): Promise<void> {
 
   log.info('Burning overlay (rust)', filePath)
 
-  await run(RUST_OVERLAY, ['--in-place', '--quiet', ...overlayArgs(), filePath])
-  await rememberBurned(filePath, true)
+  try {
+    await run(RUST_OVERLAY, ['--in-place', '--quiet', ...overlayArgs(), filePath], signal)
+    await rememberBurned(filePath, true)
+  } catch (error) {
+    // A killed Rust process cannot run its own cleanup, so remove its temp file.
+    await removeOverlayPartials(filePath)
+    throw error
+  }
 
   log.info(`Burned overlay: ${file}`)
 }

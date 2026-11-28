@@ -66,7 +66,14 @@ export async function pathExists(target: string): Promise<boolean> {
 }
 
 
-export async function run(command: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync(command, args, { maxBuffer: 32 * 1024 * 1024 })
+export async function run(
+  command: string,
+  args: string[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const { stdout } = await execFileAsync(command, args, {
+    maxBuffer: 32 * 1024 * 1024,
+    signal,
+  })
   return stdout
 }

@@ -13,13 +13,16 @@
   <h1>Video queue</h1>
   <pre id="status">Connecting…</pre>
   <button id="process">Process</button>
+  <button id="stop" disabled>Stop</button>
   <button id="concatenate">Concatenate</button>
   <script>
     const status = document.getElementById('status')
     const processButton = document.getElementById('process')
+    const stopButton = document.getElementById('stop')
     const concatenateButton = document.getElementById('concatenate')
     const source = new EventSource('/')
     let concatenatePending = false
+    let stopPending = false
 
     source.addEventListener('status', (event) => {
       const update = JSON.parse(event.data)
@@ -36,7 +39,7 @@
           : 'Concatenating: none'
       ].join('\n')
 
-      const isProcessing = !!update.processingItem;
+      const isProcessing = !!update.processingItem || update.queueSize > 0;
       if (isProcessing) {
         processButton.textContent = `Processing...`
         processButton.disabled = true
@@ -44,6 +47,9 @@
         processButton.disabled = false
         processButton.textContent = `Process ${update.convertibleFilesCount > 0 ? `(${update.convertibleFilesCount})` : ''}` 
       }
+
+      stopButton.disabled = !isProcessing || stopPending
+      stopButton.textContent = stopPending ? 'Stopping...' : 'Stop'
 
       const isConcatenating = !!update.concatenating || concatenatePending;
       concatenateButton.textContent = isConcatenating ? 'Concatenating...' : 'Concatenate'
@@ -56,6 +62,14 @@
 
     processButton.addEventListener('click', () => {
       fetch('/process', {method: 'post'})
+    })
+
+    stopButton.addEventListener('click', () => {
+      if (stopPending) return
+      stopPending = true
+      fetch('/stop', {method: 'post'}).finally(() => {
+        stopPending = false
+      })
     })
 
     concatenateButton.addEventListener('click', () => {

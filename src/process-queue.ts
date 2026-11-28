@@ -7,6 +7,13 @@ type QueueEntry<T> = {
 type ActiveItem<T> = {
   item: T
   startedAt: Temporal.Instant
+  controller: AbortController
+}
+
+type ProcessFunction<T> = (item: T, signal: AbortSignal) => Promise<void>
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError'
 }
 
 /**
@@ -24,9 +31,9 @@ export class ProcessQueue<T> {
 
   readonly errors: unknown[] = []
 
-  private readonly process: (item: T) => Promise<void>
+  private readonly process: ProcessFunction<T>
 
-  constructor(process: (item: T) => Promise<void>, concurrency = 1) {
+  constructor(process: ProcessFunction<T>, concurrency = 1) {
     if (!Number.isInteger(concurrency) || concurrency < 1) {
       throw new Error('concurrency must be a positive integer')
     }
@@ -115,11 +122,26 @@ export class ProcessQueue<T> {
     })
   }
 
+  /**
+   * Aborts active work and drops queued items. The queue stays usable so the
+   * caller can start a fresh batch afterwards.
+   */
+  cancel(): void {
+    this.abortActive()
+
+    for (const entry of this.queue.splice(0)) {
+      entry.reject(new Error('ProcessQueue was cancelled'))
+    }
+
+    this.flushIdleWaiters()
+  }
+
   /** Stops the workers and rejects anything still waiting in the queue. */
   stop(): void {
     if (this.stopped) return
 
     this.stopped = true
+    this.abortActive()
 
     for (const entry of this.queue.splice(0)) {
       const error = new Error('ProcessQueue was stopped before this item was processed')
@@ -140,17 +162,19 @@ export class ProcessQueue<T> {
         continue
       }
 
+      const controller = new AbortController()
       const active: ActiveItem<T> = {
         item: entry.item,
         startedAt: Temporal.Now.instant(),
+        controller,
       }
       this.active.push(active)
 
       try {
-        await this.process(entry.item)
+        await this.process(entry.item, controller.signal)
         entry.resolve()
       } catch (error) {
-        this.errors.push(error)
+        if (!isAbortError(error)) this.errors.push(error)
         entry.reject(error)
       } finally {
         const index = this.active.indexOf(active)
@@ -161,6 +185,10 @@ export class ProcessQueue<T> {
     }
 
     this.flushIdleWaiters()
+  }
+
+  private abortActive(): void {
+    for (const active of this.active) active.controller.abort()
   }
 
   private waitForWork(): Promise<void> {

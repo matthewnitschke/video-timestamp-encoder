@@ -1,4 +1,4 @@
-import { rm } from 'node:fs/promises'
+import { rename, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { Logger } from 'tslog';
 import { pathExists, run } from './utils.ts';
@@ -7,7 +7,7 @@ const log = new Logger({ name: 'convert' });
 
 const FFMPEG = process.env.FFMPEG ?? 'ffmpeg'
 
-export async function convertToMp4(filePath: string): Promise<string> {
+export async function convertToMp4(filePath: string, signal?: AbortSignal): Promise<string> {
   log.info('Converting to mp4', { filePath })
   if (filePath.toLowerCase().endsWith('.mp4')) return filePath;
 
@@ -18,6 +18,11 @@ export async function convertToMp4(filePath: string): Promise<string> {
     console.log(`${filePath}: ${outputName} already exists, skipping`)
     return filePath;
   }
+
+  const tempPath = path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.${process.pid}.in_progress.mp4`,
+  )
 
   try {
     await run(FFMPEG, [
@@ -35,14 +40,15 @@ export async function convertToMp4(filePath: string): Promise<string> {
       'copy',
       '-c:a',
       'copy',
-      outputPath,
-    ])
+      tempPath,
+    ], signal)
 
+    await rename(tempPath, outputPath)
     await rm(filePath)
 
     return outputPath;
   } catch (error) {
-    await rm(outputPath, { force: true }).catch(() => {})
+    await rm(tempPath, { force: true }).catch(() => {})
     throw error;
   }
 }
