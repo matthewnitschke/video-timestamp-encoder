@@ -17,10 +17,10 @@ function isAbortError(error: unknown): boolean {
 }
 
 /**
- * FIFO queue with a fixed number of long-lived workers: the first item added
- * is the first one picked up. Workers stay alive for the lifetime of the queue
- * and park on a promise signal when there is no work, so they neither poll nor
- * block Node's event loop.
+ * FIFO queue with a configurable number of long-lived workers: the first item
+ * added is the first one picked up. Workers stay alive for the lifetime of the
+ * queue and park on a promise signal when there is no work, so they neither
+ * poll nor block Node's event loop.
  */
 export class ProcessQueue<T> {
   private readonly queue: QueueEntry<T>[] = []
@@ -28,6 +28,8 @@ export class ProcessQueue<T> {
   private readonly wakeWaiters: Array<() => void> = []
   private readonly active: ActiveItem<T>[] = []
   private stopped = false
+  private workers = 0
+  private targetConcurrency: number
 
   readonly errors: unknown[] = []
 
@@ -38,6 +40,7 @@ export class ProcessQueue<T> {
       throw new Error('concurrency must be a positive integer')
     }
     this.process = process
+    this.targetConcurrency = concurrency
     for (let i = 0; i < concurrency; i++) void this.worker()
   }
 
@@ -68,6 +71,37 @@ export class ProcessQueue<T> {
   /** Alias for runtime. */
   get currentRuntime(): Temporal.Duration | undefined {
     return this.runtime
+  }
+
+  /** The desired number of concurrent workers. */
+  get concurrency(): number {
+    return this.targetConcurrency
+  }
+
+  /** Number of workers currently running, including those finishing in-flight work. */
+  get workerCount(): number {
+    return this.workers
+  }
+
+  /**
+   * Changes the desired worker count. Scaling up spawns workers immediately;
+   * scaling down lets in-flight jobs finish and retires excess workers when
+   * they would otherwise pick up more work.
+   */
+  setConcurrency(concurrency: number): void {
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new Error('concurrency must be a positive integer')
+    }
+
+    this.targetConcurrency = concurrency
+
+    if (this.stopped) return
+
+    if (this.workers < concurrency) {
+      for (let i = this.workers; i < concurrency; i++) void this.worker()
+    } else if (this.workers > concurrency) {
+      this.wakeWorkers()
+    }
   }
 
   /**
@@ -154,37 +188,48 @@ export class ProcessQueue<T> {
   }
 
   private async worker(): Promise<void> {
-    while (!this.stopped) {
-      const entry = this.queue.shift()
+    this.workers++
 
-      if (!entry) {
-        await this.waitForWork()
-        continue
+    try {
+      while (!this.stopped) {
+        if (this.workers > this.targetConcurrency) return
+
+        const entry = this.queue.shift()
+
+        if (!entry) {
+          await this.waitForWork()
+          continue
+        }
+
+        const controller = new AbortController()
+        const active: ActiveItem<T> = {
+          item: entry.item,
+          startedAt: Temporal.Now.instant(),
+          controller,
+        }
+        this.active.push(active)
+
+        try {
+          await this.process(entry.item, controller.signal)
+          entry.resolve()
+        } catch (error) {
+          if (!isAbortError(error)) this.errors.push(error)
+          entry.reject(error)
+        } finally {
+          const index = this.active.indexOf(active)
+          if (index !== -1) this.active.splice(index, 1)
+        }
+
+        if (this.queue.length === 0 && this.active.length === 0) this.flushIdleWaiters()
       }
-
-      const controller = new AbortController()
-      const active: ActiveItem<T> = {
-        item: entry.item,
-        startedAt: Temporal.Now.instant(),
-        controller,
+    } finally {
+      this.workers--
+      if (!this.stopped && this.workers < this.targetConcurrency) {
+        for (let i = this.workers; i < this.targetConcurrency; i++) void this.worker()
       }
-      this.active.push(active)
-
-      try {
-        await this.process(entry.item, controller.signal)
-        entry.resolve()
-      } catch (error) {
-        if (!isAbortError(error)) this.errors.push(error)
-        entry.reject(error)
-      } finally {
-        const index = this.active.indexOf(active)
-        if (index !== -1) this.active.splice(index, 1)
-      }
-
-      if (this.queue.length === 0 && this.active.length === 0) this.flushIdleWaiters()
+      this.wakeWorkers()
+      this.flushIdleWaiters()
     }
-
-    this.flushIdleWaiters()
   }
 
   private abortActive(): void {
@@ -203,7 +248,9 @@ export class ProcessQueue<T> {
   }
 
   private flushIdleWaiters(): void {
-    const waiters = this.idleWaiters.splice(0)
-    for (const resolve of waiters) resolve()
+    if (this.active.length === 0 && this.queue.length === 0) {
+      const waiters = this.idleWaiters.splice(0)
+      for (const resolve of waiters) resolve()
+    }
   }
 }

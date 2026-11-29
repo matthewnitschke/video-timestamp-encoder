@@ -7,6 +7,12 @@
   <style>
     body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2rem; }
     pre { white-space: pre-wrap; }
+    fieldset { margin-top: 1.5rem; max-width: 40rem; }
+    label { display: grid; gap: 0.25rem; margin: 0.75rem 0; }
+    input, select { font: inherit; padding: 0.25rem 0.4rem; }
+    small { display: block; color: #555; font-size: 12px; line-height: 1.4; font-weight: normal; }
+    .row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.75rem; }
+    .muted { color: #555; }
   </style>
 </head>
 <body>
@@ -15,14 +21,130 @@
   <button id="process">Process</button>
   <button id="stop" disabled>Stop</button>
   <button id="concatenate">Concatenate</button>
+
+  <fieldset>
+    <legend>Overlay Settings</legend>
+    <p class="muted">Changes apply to future jobs. Jobs already running keep their current settings.</p>
+    <form id="settings-form">
+      <label>Parallel jobs
+        <input id="setting-parallelJobs" name="parallelJobs" type="number" min="1" step="1">
+        <small>Number of conversion/overlay jobs to run at once. Increasing can improve throughput, but uses more CPU and RAM; keep <code>parallelJobs × threads</code> near physical core count. 4K encodes can use over 1 GiB each. Scaling up takes effect immediately.</small>
+      </label>
+      <label>Overlay encoder
+        <select id="setting-encoder" name="encoder">
+          <option value="">Default (auto)</option>
+          <option value="auto">auto</option>
+          <option value="libx264">libx264</option>
+          <option value="videotoolbox">videotoolbox</option>
+          <option value="nvenc">nvenc</option>
+          <option value="qsv">qsv</option>
+        </select>
+        <small>Video encoder used for the overlay re-encode. <code>auto</code> uses libx264 with hardware fallback behavior. Hardware encoders (nvenc/videotoolbox/qsv) are usually faster on compatible machines, but quality/bitrate behavior differs from x264.</small>
+      </label>
+      <label>Overlay preset
+        <select id="setting-preset" name="preset">
+          <option value="">Default (veryfast)</option>
+          <option value="ultrafast">ultrafast</option>
+          <option value="superfast">superfast</option>
+          <option value="veryfast">veryfast</option>
+          <option value="faster">faster</option>
+          <option value="fast">fast</option>
+          <option value="medium">medium</option>
+          <option value="slow">slow</option>
+          <option value="slower">slower</option>
+          <option value="veryslow">veryslow</option>
+        </select>
+        <small>x264 speed/compression tradeoff. Faster presets encode quicker but produce larger files or lower quality at the same CRF; slower presets compress better but take longer. Mainly affects libx264.</small>
+      </label>
+      <label>Overlay CRF
+        <input id="setting-crf" name="crf" type="text" placeholder="18">
+        <small>Constant quality for software encoders (x264), range 0-51. Lower values give better quality and larger files; higher values give smaller files and more compression artifacts. Default is 18.</small>
+      </label>
+      <label>Hardware BPP
+        <input id="setting-bpp" name="bpp" type="text" placeholder="0.20">
+        <small>Bits-per-pixel used to estimate bitrate for hardware encoders. Higher values usually improve quality but create larger files; lower values reduce size/bitrate at the risk of visible artifacts.</small>
+      </label>
+      <div class="row">
+        <button type="submit">Save overlay settings</button>
+        <span id="settings-status" class="muted"></span>
+      </div>
+    </form>
+  </fieldset>
+
   <script>
     const status = document.getElementById('status')
     const processButton = document.getElementById('process')
     const stopButton = document.getElementById('stop')
     const concatenateButton = document.getElementById('concatenate')
+    const settingsForm = document.getElementById('settings-form')
+    const settingsStatus = document.getElementById('settings-status')
     const source = new EventSource('/')
     let concatenatePending = false
     let stopPending = false
+    let settingsDirty = false
+
+    const settingFields = ['parallelJobs', 'encoder', 'preset', 'crf', 'bpp']
+
+    function setSettingsForm(settings) {
+      for (const field of settingFields) {
+        const input = document.getElementById('setting-' + field)
+        if (!input) continue
+        const value = settings?.[field]
+        const normalized = value === undefined || value === null ? '' : String(value)
+
+        if (input.tagName === 'SELECT') {
+          for (const option of [...input.options]) {
+            if (option.dataset.custom) option.remove()
+          }
+          if (normalized !== '' && ![...input.options].some((option) => option.value === normalized)) {
+            const option = document.createElement('option')
+            option.value = normalized
+            option.textContent = normalized + ' (custom)'
+            option.dataset.custom = 'true'
+            input.append(option)
+          }
+        }
+
+        input.value = normalized
+      }
+    }
+
+    function readSettingsForm() {
+      return {
+        parallelJobs: Number(document.getElementById('setting-parallelJobs').value),
+        encoder: document.getElementById('setting-encoder').value,
+        preset: document.getElementById('setting-preset').value,
+        crf: document.getElementById('setting-crf').value,
+        bpp: document.getElementById('setting-bpp').value,
+      }
+    }
+
+    for (const field of settingFields) {
+      const input = document.getElementById('setting-' + field)
+      input.addEventListener('input', () => {
+        settingsDirty = true
+        settingsStatus.textContent = 'Unsaved changes'
+      })
+    }
+
+    settingsForm.addEventListener('submit', async (event) => {
+      event.preventDefault()
+      settingsStatus.textContent = 'Saving...'
+      try {
+        const response = await fetch('/settings', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(readSettingsForm()),
+        })
+        if (!response.ok) throw new Error('Save failed')
+        const settings = await response.json()
+        settingsDirty = false
+        setSettingsForm(settings)
+        settingsStatus.textContent = 'Saved'
+      } catch (error) {
+        settingsStatus.textContent = 'Save failed'
+      }
+    })
 
     source.addEventListener('status', (event) => {
       const update = JSON.parse(event.data)
@@ -34,6 +156,7 @@
       status.textContent = [
         'Queue size: ' + update.queueSize,
         update.processingItem ? 'Processing:' + runtime + item : 'Processing: none',
+        'Parallel jobs: ' + (update.parallelJobs ?? '?') + ' (active workers: ' + (update.activeWorkers ?? '?') + ')',
         update.concatenating || concatenatePending
           ? 'Concatenating:' + concatenateRuntime + concatenationYear
           : 'Concatenating: none'
@@ -45,7 +168,7 @@
         processButton.disabled = true
       } else {
         processButton.disabled = false
-        processButton.textContent = `Process ${update.convertibleFilesCount > 0 ? `(${update.convertibleFilesCount})` : ''}` 
+        processButton.textContent = `Process ${update.convertibleFilesCount > 0 ? `(${update.convertibleFilesCount})` : ''}`
       }
 
       stopButton.disabled = !isProcessing || stopPending
@@ -54,6 +177,10 @@
       const isConcatenating = !!update.concatenating || concatenatePending;
       concatenateButton.textContent = isConcatenating ? 'Concatenating...' : 'Concatenate'
       concatenateButton.disabled = isConcatenating
+
+      if (!settingsDirty && update.settings) {
+        setSettingsForm(update.settings)
+      }
     })
 
     source.onerror = () => {

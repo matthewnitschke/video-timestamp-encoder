@@ -8,19 +8,18 @@ import { burnOverlayRust, hasBurnedOverlay } from './burn-overlay.ts';
 import { ProcessQueue } from './process-queue.ts';
 import { ConvertibleFilesMonitor } from './convertable-files-monitor.ts';
 import { concatenateYear, findOverlaidYears } from './concatenate.ts';
+import { getSettings, updateSettings } from './settings.ts';
 
 
 const DIR = process.env.MEDIA_DIR
 if (!DIR) throw Error('Missing MEDIA_DIR env var')
-
-const PARALLEL_JOBS = Number(process.env.PARALLEL_JOBS || 1)
 
 const processQueue = new ProcessQueue<string>(
   async (file, signal) => {
     let newFile = await convertToMp4(file, signal);
     await burnOverlayRust(newFile, signal);
   },
-  PARALLEL_JOBS,
+  getSettings().parallelJobs,
 )
 const concatenationQueue = new ProcessQueue<string>(
   (year) => concatenateYear(DIR, year),
@@ -76,6 +75,19 @@ app.post('/concatenate', async (c) => {
   return c.text('ok');
 })
 
+app.get('/settings', (c) => {
+  return c.json(getSettings())
+})
+
+app.post('/settings', async (c) => {
+  const body = await c.req.json<Partial<Record<string, unknown>>>()
+  const settings = updateSettings(body)
+
+  processQueue.setConcurrency(settings.parallelJobs)
+
+  return c.json(settings)
+})
+
 function formatTime(duration: Temporal.Duration | undefined) {
   if (!duration) return '';
 
@@ -94,10 +106,13 @@ function buildStatus() {
     processingItem: processQueue.processing,
     currentItem: currentItem ? path.basename(currentItem) : undefined,
     runtime: formatTime(processQueue.currentRuntime) || undefined,
+    parallelJobs: processQueue.concurrency,
+    activeWorkers: processQueue.workerCount,
     concatenating: concatenationQueue.processing,
     concatenationYear: concatenationQueue.currentItem,
     concatenationRuntime: formatTime(concatenationQueue.currentRuntime) || undefined,
     convertibleFilesCount: convertibleFilesMonitor.files.size,
+    settings: getSettings(),
   }
 }
 

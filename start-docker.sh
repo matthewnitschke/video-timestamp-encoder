@@ -14,8 +14,6 @@ docker run --rm -it --init \
 	-e OVERLAY_ENCODER \
 	-e OVERLAY_PRESET \
 	-e OVERLAY_CRF \
-	-e OVERLAY_THREADS \
-	-e OVERLAY_ENCODER_THREADS \
 	-e OVERLAY_BPP \
 	-e PARALLEL_JOBS \
 	-v "$PWD/src:/app/src" \

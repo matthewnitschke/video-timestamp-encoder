@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Logger } from 'tslog';
 import { run } from './utils.ts';
+import { overlayArgs } from './settings.ts';
 
 let log = new Logger({ name: 'burn-overlay' });
 
@@ -132,21 +133,6 @@ export async function burnOverlay(
   } finally {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
-}
-
-function overlayArgs(): string[] {
-  const args: string[] = []
-  const add = (name: string, value: string | undefined) => {
-    if (value !== undefined && value !== '') args.push(name, value)
-  }
-
-  add('--encoder', process.env.OVERLAY_ENCODER)
-  add('--preset', process.env.OVERLAY_PRESET)
-  add('--crf', process.env.OVERLAY_CRF)
-  add('--threads', process.env.OVERLAY_THREADS)
-  add('--encoder-threads', process.env.OVERLAY_ENCODER_THREADS)
-  add('--bpp', process.env.OVERLAY_BPP)
-  return args
 }
 
 export async function burnOverlayRust(filePath: string, signal?: AbortSignal): Promise<void> {
