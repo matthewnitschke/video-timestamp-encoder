@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process';
 import { access, constants, stat } from 'node:fs/promises'
 import { promisify } from 'node:util';
+import { Logger } from 'tslog';
 
 const execFileAsync = promisify(execFile)
+const log = new Logger({ name: 'run' });
 
 export async function asyncFilter<T>(
   items: readonly T[],
@@ -71,9 +73,34 @@ export async function run(
   args: string[],
   signal?: AbortSignal,
 ): Promise<string> {
-  const { stdout } = await execFileAsync(command, args, {
-    maxBuffer: 32 * 1024 * 1024,
-    signal,
-  })
-  return stdout
+  const startedAt = Date.now()
+  log.info('exec start', { command, args })
+  try {
+    const { stdout, stderr } = await execFileAsync(command, args, {
+      maxBuffer: 32 * 1024 * 1024,
+      signal,
+    })
+
+    const durationMs = Date.now() - startedAt
+    if (stderr?.trim()) {
+      log.warn('exec stderr', { command, durationMs, stderr: stderr.trim().slice(0, 4000) })
+    }
+    log.info('exec done', { command, durationMs, stdoutBytes: stdout?.length ?? 0 })
+
+    return stdout
+  } catch (error) {
+    const durationMs = Date.now() - startedAt
+    const err = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string; code?: unknown; signal?: unknown }
+    log.error('exec failed', {
+      command,
+      args,
+      durationMs,
+      message: err.message,
+      code: err.code,
+      signal: err.signal,
+      stdout: err.stdout?.trim().slice(0, 4000),
+      stderr: err.stderr?.trim().slice(0, 4000),
+    })
+    throw error
+  }
 }

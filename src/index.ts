@@ -9,6 +9,9 @@ import { ProcessQueue } from './process-queue.ts';
 import { ConvertibleFilesMonitor } from './convertable-files-monitor.ts';
 import { concatenateYear, findOverlaidYears } from './concatenate.ts';
 import { getSettings, updateSettings } from './settings.ts';
+import { Logger } from 'tslog';
+
+const log = new Logger({ name: 'server' });
 
 
 const DIR = process.env.MEDIA_DIR
@@ -22,7 +25,14 @@ const processQueue = new ProcessQueue<string>(
   getSettings().parallelJobs,
 )
 const concatenationQueue = new ProcessQueue<string>(
-  (year) => concatenateYear(DIR, year),
+  async (year) => {
+    try {
+      await concatenateYear(DIR, year)
+    } catch (error) {
+      log.error('concatenation job failed', { year, error })
+      throw error
+    }
+  },
 )
 const convertibleFilesMonitor = new ConvertibleFilesMonitor(DIR);
 
@@ -70,9 +80,25 @@ app.post('/stop', async (c) => {
 })
 
 app.post('/concatenate', async (c) => {
-  concatenationQueue.add(...await findOverlaidYears(DIR))
+  try {
+    const years = await findOverlaidYears(DIR)
+    log.info('enqueue concatenation', { years, queueSize: concatenationQueue.size, processing: concatenationQueue.processing })
 
-  return c.text('ok');
+    if (years.length === 0) {
+      log.warn('no overlaid years found to concatenate', { dir: DIR })
+      return c.json({ ok: false, message: 'No overlaid years found to concatenate', years: [] }, 400)
+    }
+
+    void concatenationQueue.add(...years).catch((error) => {
+      // Individual job failures are also logged by the queue worker.
+      log.error('concatenation queue reported failure', { error })
+    })
+
+    return c.json({ ok: true, years });
+  } catch (error) {
+    log.error('failed to enqueue concatenation', { error, dir: DIR })
+    return c.json({ ok: false, message: error instanceof Error ? error.message : String(error) }, 500)
+  }
 })
 
 app.get('/settings', (c) => {

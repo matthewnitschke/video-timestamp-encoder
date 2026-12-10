@@ -38,27 +38,34 @@ async function mapWithConcurrency<T, R>(
 /** Years with at least one already-overlaid clip, in chronological order. */
 export async function findOverlaidYears(dir: string): Promise<string[]> {
   const clips = await findOverlaidClips(dir)
-  return [...clips.keys()].sort()
+  const years = [...clips.keys()].sort()
+  log.info('found overlaid years', { dir, years, yearCounts: Object.fromEntries([...clips.entries()].map(([year, files]) => [year, files.length])) })
+  return years
 }
 
 /** Concatenate every overlaid clip from `year` into `<dir>/<year>.mp4`. */
 export async function concatenateYear(dir: string, year: string): Promise<void> {
+  log.info(`starting concatenation`, { dir, year, videoConcat: VIDEO_CONCAT, ffmpeg: FFMPEG })
+
   const clips = (await findOverlaidClips(dir)).get(year) ?? []
+  log.info(`found clips for year`, { year, count: clips.length })
   if (clips.length === 0) throw new Error(`no overlaid clips found for ${year}`)
 
   if (!existsSync(VIDEO_CONCAT)) {
-    throw new Error(
-      `missing ${VIDEO_CONCAT}; build it with "cargo build --release" in ${CONCAT_DIR}`,
-    )
+    const message = `missing ${VIDEO_CONCAT}; build it with "cargo build --release" in ${CONCAT_DIR}`
+    log.error(message)
+    throw new Error(message)
   }
 
   const output = path.join(dir, `${year}.mp4`)
   const concatPath = path.join(dir, `.${year}.mp4.concatenating.partial.mp4`)
   const taggedPath = path.join(dir, `.${year}.mp4.overlaid.partial.mp4`)
 
-  log.info(`concatenating ${clips.length} clips for ${year}`)
+  log.info(`concatenating ${clips.length} clips for ${year}`, { output, concatPath, taggedPath })
+  log.debug('clip list', clips)
 
   try {
+    log.info('running video-concat', { command: VIDEO_CONCAT, args: ['--chapters', '-y', '-o', concatPath, `...${clips.length} clips`] })
     await run(VIDEO_CONCAT, [
       '--chapters',
       '-y',
@@ -66,10 +73,12 @@ export async function concatenateYear(dir: string, year: string): Promise<void> 
       concatPath,
       ...clips,
     ])
+    log.info('video-concat finished', { concatPath })
 
     // The concatenator deliberately drops input metadata, so tag the result
     // here. `burned` keeps existing consumers working; `overlayed` is the
     // explicit marker that this file has already been processed.
+    log.info('tagging concatenated output', { taggedPath })
     await run(FFMPEG, [
       '-hide_banner',
       '-loglevel',
@@ -93,8 +102,9 @@ export async function concatenateYear(dir: string, year: string): Promise<void> 
     ])
 
     await rename(taggedPath, output)
-    log.info(`wrote ${path.basename(output)}`)
+    log.info(`wrote ${path.basename(output)}`, { output })
   } catch (error) {
+    log.error(`concatenation failed for ${year}`, { error, output, concatPath, taggedPath })
     await rm(taggedPath, { force: true }).catch(() => {})
     throw error
   } finally {
@@ -103,7 +113,8 @@ export async function concatenateYear(dir: string, year: string): Promise<void> 
 }
 
 async function findOverlaidClips(dir: string): Promise<Map<string, string[]>> {
-  const entries = await readdir(path.resolve(dir), {
+  const resolvedDir = path.resolve(dir)
+  const entries = await readdir(resolvedDir, {
     withFileTypes: true,
     recursive: true,
   })
@@ -128,6 +139,8 @@ async function findOverlaidClips(dir: string): Promise<Map<string, string[]>> {
     candidates.push({ year: date[2]!, file })
   }
 
+  log.info('scanned for concatenation candidates', { dir: resolvedDir, totalEntries: entries.length, datedCandidates: candidates.length })
+
   const byYear = new Map<string, string[]>()
   const results = await mapWithConcurrency(candidates, PROBE_CONCURRENCY, async ({ year, file }) => ({
     year,
@@ -135,11 +148,19 @@ async function findOverlaidClips(dir: string): Promise<Map<string, string[]>> {
     overlaid: await hasBurnedOverlay(file),
   }))
 
+  const skippedNotOverlaid: string[] = []
   for (const { year, file, overlaid } of results) {
-    if (!overlaid) continue
+    if (!overlaid) {
+      skippedNotOverlaid.push(path.basename(file))
+      continue
+    }
     const clips = byYear.get(year) ?? []
     clips.push(file)
     byYear.set(year, clips)
+  }
+
+  if (skippedNotOverlaid.length > 0) {
+    log.info('skipped dated mp4 files without burned/overlayed metadata', { count: skippedNotOverlaid.length, sample: skippedNotOverlaid.slice(0, 10) })
   }
 
   for (const clips of byYear.values()) {
