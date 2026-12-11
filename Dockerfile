@@ -65,6 +65,8 @@ ENV NODE_ENV=production
 ENV PORT=3000
 # Mount the folder you want to list here: -v /path/to/videos:/media
 ENV MEDIA_DIR=/media
+ARG BUILD_COMMIT=unknown
+ENV BUILD_COMMIT=$BUILD_COMMIT
 
 RUN mkdir -p /media && chown node:node /media
 

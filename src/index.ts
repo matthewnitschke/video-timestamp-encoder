@@ -13,6 +13,7 @@ import { Logger } from 'tslog';
 
 const log = new Logger({ name: 'server' });
 
+const BUILD_COMMIT = process.env.BUILD_COMMIT ?? 'unknown'
 
 const DIR = process.env.MEDIA_DIR
 if (!DIR) throw Error('Missing MEDIA_DIR env var')
@@ -128,6 +129,7 @@ function buildStatus() {
   const currentItem = processQueue.currentItem
 
   return {
+    buildCommit: BUILD_COMMIT,
     queueSize: processQueue.size,
     processingItem: processQueue.processing,
     currentItem: currentItem ? path.basename(currentItem) : undefined,
@@ -146,5 +148,9 @@ serve({
   fetch: app.fetch,
   port: Number(process.env.PORT ?? 3000)
 }, (info) => {
-  console.log(`Server is running on http://localhost:${info.port}`)
+  log.info('server started', {
+    url: `http://localhost:${info.port}`,
+    buildCommit: BUILD_COMMIT,
+    mediaDir: DIR,
+  })
 })
