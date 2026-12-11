@@ -839,20 +839,45 @@ impl ClipAudio {
     fn push(&mut self, decoded: &frame::Audio, state: &mut State, audio_end: i64) -> Result<()> {
         self.ensure_resampler(decoded, state, audio_end)?;
 
-        let capacity = (decoded.samples() as u64 * AUDIO_RATE as u64
-            / self.in_rate.max(1) as u64
-            + 512) as usize;
-        let mut output = frame::Audio::new(
-            Sample::F32(format::sample::Type::Planar),
-            capacity,
-            ChannelLayout::STEREO,
-        );
+        let mut output = self.make_output(decoded.samples());
         let now = Instant::now();
-        self.resampler
-            .run(decoded, &mut output)
-            .context("resampling audio")?;
-        state.timings.audio += now.elapsed();
-        self.append_output(&output, state, audio_end)
+        if self.resampler.run(decoded, &mut output).is_ok() {
+            state.timings.audio += now.elapsed();
+            return self.append_output(&output, state, audio_end);
+        }
+
+        // Some parameter changes are not detectable from frame metadata alone
+        // (or ffmpeg reports them inconsistently). Recreate and retry.
+        self.force_recreate_from_frame(decoded, state, audio_end)?;
+        output = self.make_output(decoded.samples());
+        let now = Instant::now();
+        if self.resampler.run(decoded, &mut output).is_ok() {
+            state.timings.audio += now.elapsed();
+            return self.append_output(&output, state, audio_end);
+        }
+
+        // Last resort: ignore frame layout and derive from channels only.
+        self.force_recreate_from_channels(decoded, state, audio_end)?;
+        output = self.make_output(decoded.samples());
+        let now = Instant::now();
+        match self.resampler.run(decoded, &mut output) {
+            Ok(_) => {
+                state.timings.audio += now.elapsed();
+                self.append_output(&output, state, audio_end)
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: dropping audio frame due to resample error ({error:?}); format={:?} rate={} channels={} layout_empty={} layout_bits={}",
+                    decoded.format(),
+                    decoded.rate(),
+                    decoded.channels(),
+                    decoded.channel_layout().is_empty(),
+                    decoded.channel_layout().bits(),
+                );
+                // Drop this frame's audio; timeline padding at clip end keeps sync.
+                Ok(())
+            }
+        }
     }
 
     fn flush(&mut self, state: &mut State, audio_end: i64) -> Result<()> {
@@ -861,10 +886,21 @@ impl ClipAudio {
             8192,
             ChannelLayout::STEREO,
         );
-        self.resampler
-            .flush(&mut output)
-            .context("flushing audio resampler")?;
-        self.append_output(&output, state, audio_end)
+        let _ = self.resampler.flush(&mut output);
+        if output.samples() > 0 {
+            let _ = self.append_output(&output, state, audio_end);
+        }
+        Ok(())
+    }
+
+    fn make_output(&self, in_samples: usize) -> frame::Audio {
+        let capacity = (in_samples as u64 * AUDIO_RATE as u64 / self.in_rate.max(1) as u64 + 512)
+            as usize;
+        frame::Audio::new(
+            Sample::F32(format::sample::Type::Planar),
+            capacity.max(1),
+            ChannelLayout::STEREO,
+        )
     }
 
     fn ensure_resampler(
@@ -896,15 +932,87 @@ impl ClipAudio {
             8192,
             ChannelLayout::STEREO,
         );
-        self.resampler
-            .flush(&mut output)
-            .context("flushing audio resampler before reconfigure")?;
-        self.append_output(&output, state, audio_end)?;
+        let _ = self.resampler.flush(&mut output);
+        if output.samples() > 0 {
+            let _ = self.append_output(&output, state, audio_end);
+        }
 
         self.resampler = make_resampler(format, layout, rate)?;
         self.in_format = format;
         self.in_layout_bits = layout_bits;
         self.in_channels = channels;
+        self.in_rate = rate;
+        Ok(())
+    }
+
+    fn force_recreate_from_frame(
+        &mut self,
+        decoded: &frame::Audio,
+        state: &mut State,
+        audio_end: i64,
+    ) -> Result<()> {
+        // Best-effort flush of the old resampler; it may fail due to the same
+        // input mismatch that triggered the retry.
+        let mut output = frame::Audio::new(
+            Sample::F32(format::sample::Type::Planar),
+            8192,
+            ChannelLayout::STEREO,
+        );
+        let _ = self.resampler.flush(&mut output);
+        if output.samples() > 0 {
+            let _ = self.append_output(&output, state, audio_end);
+        }
+
+        let (layout, layout_bits, channels) =
+            normalize_layout(decoded.channel_layout(), decoded.channels());
+        let format = decoded.format();
+        let rate = if decoded.rate() > 0 {
+            decoded.rate()
+        } else {
+            self.in_rate
+        };
+
+        self.resampler = make_resampler(format, layout, rate)?;
+        self.in_format = format;
+        self.in_layout_bits = layout_bits;
+        self.in_channels = channels;
+        self.in_rate = rate;
+        Ok(())
+    }
+
+    fn force_recreate_from_channels(
+        &mut self,
+        decoded: &frame::Audio,
+        state: &mut State,
+        audio_end: i64,
+    ) -> Result<()> {
+        let mut output = frame::Audio::new(
+            Sample::F32(format::sample::Type::Planar),
+            8192,
+            ChannelLayout::STEREO,
+        );
+        let _ = self.resampler.flush(&mut output);
+        if output.samples() > 0 {
+            let _ = self.append_output(&output, state, audio_end);
+        }
+
+        let channels = if decoded.channels() > 0 {
+            decoded.channels()
+        } else {
+            self.in_channels.max(2)
+        };
+        let layout = ChannelLayout::default(channels as i32);
+        let format = decoded.format();
+        let rate = if decoded.rate() > 0 {
+            decoded.rate()
+        } else {
+            self.in_rate
+        };
+
+        self.resampler = make_resampler(format, layout, rate)?;
+        self.in_format = format;
+        self.in_layout_bits = layout.bits();
+        self.in_channels = layout.channels().max(0) as u16;
         self.in_rate = rate;
         Ok(())
     }
@@ -928,8 +1036,15 @@ impl ClipAudio {
 }
 
 fn normalize_layout(layout: ChannelLayout, channels: u16) -> (ChannelLayout, u64, u16) {
+    let channels = if channels > 0 {
+        channels
+    } else if !layout.is_empty() && layout.channels() > 0 {
+        layout.channels() as u16
+    } else {
+        2
+    };
     let layout = if layout.is_empty() || layout.channels() <= 0 {
-        ChannelLayout::default(channels.max(1) as i32)
+        ChannelLayout::default(channels as i32)
     } else {
         layout
     };
@@ -946,7 +1061,7 @@ fn make_resampler(
     resampling::Context::get(
         in_format,
         in_layout,
-        in_rate,
+        in_rate.max(1),
         Sample::F32(format::sample::Type::Planar),
         ChannelLayout::STEREO,
         AUDIO_RATE,
