@@ -44,6 +44,7 @@ ENCODING:
 OUTPUT:
     -o, --output <PATH>         Destination path
                                 [default: <first stem>.concatenated.mp4]
+        --metadata <K=V>        Set a container metadata tag (repeatable)
     -y, --overwrite             Overwrite an existing output file
 
 MISC:
@@ -79,6 +80,7 @@ pub struct Options {
     pub bitrate: Option<u64>,
     pub bpp: f64,
     pub threads: usize,
+    pub metadata: Vec<(String, String)>,
     pub overwrite: bool,
     pub quiet: bool,
     pub benchmark: bool,
@@ -108,6 +110,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
     let mut bitrate = None;
     let mut bpp = 0.20;
     let mut threads = 0usize;
+    let mut metadata = Vec::new();
     let mut overwrite = false;
     let mut quiet = false;
     let mut benchmark = false;
@@ -157,6 +160,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
                     .parse()
                     .map_err(|_| "--threads: expected a number".to_string())?
             }
+            "--metadata" => {
+                let value = take_value("--metadata", inline)?;
+                let (key, value) = value
+                    .split_once('=')
+                    .ok_or_else(|| "--metadata expects KEY=VALUE".to_string())?;
+                if key.is_empty() {
+                    return Err("--metadata needs a non-empty key".into());
+                }
+                metadata.push((key.to_string(), value.to_string()));
+            }
             "-y" | "--overwrite" => overwrite = true,
             "-q" | "--quiet" => quiet = true,
             "--benchmark" => benchmark = true,
@@ -205,6 +218,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
         bitrate,
         bpp,
         threads,
+        metadata,
         overwrite,
         quiet,
         benchmark,
@@ -331,6 +345,30 @@ mod tests {
     fn parses_bitrates() {
         assert_eq!(parse_bitrate("12M").unwrap(), 12_000_000);
         assert_eq!(parse_bitrate("8000k").unwrap(), 8_000_000);
+    }
+
+    #[test]
+    fn parses_metadata_tags() {
+        let options = options(&[
+            "app",
+            "--metadata",
+            "burned=1",
+            "--metadata=overlayed=1",
+            "a.mp4",
+        ]);
+        assert_eq!(
+            options.metadata,
+            vec![
+                ("burned".to_string(), "1".to_string()),
+                ("overlayed".to_string(), "1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_metadata_without_value() {
+        let args = ["app", "--metadata", "burned", "a.mp4"];
+        assert!(parse(args.iter().map(|s| s.to_string())).is_err());
     }
 
     #[test]

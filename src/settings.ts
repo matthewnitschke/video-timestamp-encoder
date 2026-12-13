@@ -3,6 +3,10 @@ export type OverlaySettings = {
   preset: string
   crf: string
   bpp: string
+  width: string
+  height: string
+  fps: string
+  audioRate: string
 }
 
 export type AppSettings = OverlaySettings & {
@@ -25,6 +29,12 @@ const settings: AppSettings = {
   preset: process.env.OVERLAY_PRESET ?? '',
   crf: process.env.OVERLAY_CRF ?? '',
   bpp: process.env.OVERLAY_BPP ?? '',
+  // Every clip is normalized to one format while the date is burned in, so
+  // video-concat can join a whole year by stream copy instead of re-encoding.
+  width: process.env.OVERLAY_WIDTH ?? '1920',
+  height: process.env.OVERLAY_HEIGHT ?? '1080',
+  fps: process.env.OVERLAY_FPS ?? '30000/1001',
+  audioRate: process.env.OVERLAY_AUDIO_RATE ?? '48000',
   parallelJobs: parseParallelJobs(process.env.PARALLEL_JOBS, 1),
 }
 
@@ -37,6 +47,10 @@ export function updateSettings(patch: Partial<Record<keyof AppSettings, unknown>
   if ('preset' in patch) settings.preset = stringSetting(patch.preset, settings.preset)
   if ('crf' in patch) settings.crf = stringSetting(patch.crf, settings.crf)
   if ('bpp' in patch) settings.bpp = stringSetting(patch.bpp, settings.bpp)
+  if ('width' in patch) settings.width = stringSetting(patch.width, settings.width)
+  if ('height' in patch) settings.height = stringSetting(patch.height, settings.height)
+  if ('fps' in patch) settings.fps = stringSetting(patch.fps, settings.fps)
+  if ('audioRate' in patch) settings.audioRate = stringSetting(patch.audioRate, settings.audioRate)
   if ('parallelJobs' in patch) settings.parallelJobs = parseParallelJobs(patch.parallelJobs, settings.parallelJobs)
 
   return getSettings()
@@ -52,5 +66,9 @@ export function overlayArgs(): string[] {
   add('--preset', settings.preset)
   add('--crf', settings.crf)
   add('--bpp', settings.bpp)
+  add('--width', settings.width)
+  add('--height', settings.height)
+  add('--fps', settings.fps)
+  add('--audio-rate', settings.audioRate)
   return args
 }

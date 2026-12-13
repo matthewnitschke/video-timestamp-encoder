@@ -7,7 +7,6 @@ import { run } from './utils.ts'
 
 const log = new Logger({ name: 'concatenate' })
 
-const FFMPEG = process.env.FFMPEG ?? 'ffmpeg'
 const CONCAT_DIR = path.join(import.meta.dirname, 'concatenator')
 const VIDEO_CONCAT =
   process.env.VIDEO_CONCAT ?? path.join(CONCAT_DIR, 'target', 'release', 'video-concat')
@@ -45,7 +44,7 @@ export async function findOverlaidYears(dir: string): Promise<string[]> {
 
 /** Concatenate every overlaid clip from `year` into `<dir>/<year>.mp4`. */
 export async function concatenateYear(dir: string, year: string): Promise<void> {
-  log.info(`starting concatenation`, { dir, year, videoConcat: VIDEO_CONCAT, ffmpeg: FFMPEG })
+  log.info(`starting concatenation`, { dir, year, videoConcat: VIDEO_CONCAT })
 
   const clips = (await findOverlaidClips(dir)).get(year) ?? []
   log.info(`found clips for year`, { year, count: clips.length })
@@ -59,15 +58,21 @@ export async function concatenateYear(dir: string, year: string): Promise<void> 
 
   const output = path.join(dir, `${year}.mp4`)
   const concatPath = path.join(dir, `.${year}.mp4.concatenating.partial.mp4`)
-  const taggedPath = path.join(dir, `.${year}.mp4.overlaid.partial.mp4`)
 
-  log.info(`concatenating ${clips.length} clips for ${year}`, { output, concatPath, taggedPath })
+  log.info(`concatenating ${clips.length} clips for ${year}`, { output, concatPath })
   log.debug('clip list', clips)
 
   try {
     log.info('running video-concat', { command: VIDEO_CONCAT, args: ['--chapters', '-y', '-o', concatPath, `...${clips.length} clips`] })
     await run(VIDEO_CONCAT, [
       '--chapters',
+      // The concatenator drops input metadata, so tag the result in the same
+      // pass. `burned` keeps existing consumers working; `overlayed` is the
+      // explicit marker that this file has already been processed.
+      '--metadata',
+      'burned=1',
+      '--metadata',
+      'overlayed=1',
       '-y',
       '-o',
       concatPath,
@@ -75,37 +80,10 @@ export async function concatenateYear(dir: string, year: string): Promise<void> 
     ])
     log.info('video-concat finished', { concatPath })
 
-    // The concatenator deliberately drops input metadata, so tag the result
-    // here. `burned` keeps existing consumers working; `overlayed` is the
-    // explicit marker that this file has already been processed.
-    log.info('tagging concatenated output', { taggedPath })
-    await run(FFMPEG, [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-y',
-      '-i',
-      concatPath,
-      '-map',
-      '0',
-      '-map_metadata',
-      '0',
-      '-c',
-      'copy',
-      '-metadata',
-      'burned=1',
-      '-metadata',
-      'overlayed=1',
-      '-movflags',
-      'use_metadata_tags',
-      taggedPath,
-    ])
-
-    await rename(taggedPath, output)
+    await rename(concatPath, output)
     log.info(`wrote ${path.basename(output)}`, { output })
   } catch (error) {
-    log.error(`concatenation failed for ${year}`, { error, output, concatPath, taggedPath })
-    await rm(taggedPath, { force: true }).catch(() => {})
+    log.error(`concatenation failed for ${year}`, { error, output, concatPath })
     throw error
   } finally {
     await rm(concatPath, { force: true }).catch(() => {})

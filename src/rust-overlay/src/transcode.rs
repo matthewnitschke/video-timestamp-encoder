@@ -1,7 +1,10 @@
 //! Decode -> overlay -> encode/mux pipeline built directly on libav*.
 //!
 //! Non-video streams are copied at the packet level, so audio and subtitles are
-//! never re-encoded.
+//! never re-encoded. Passing `--audio-rate` switches to decoding and re-encoding
+//! audio into one AAC format instead, and together with `--width`, `--height`
+//! and `--fps` every output shares the same stream parameters. That makes a
+//! library stream-copyable by `video-concat`, which only remuxes packets.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,9 +12,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use ffmpeg::codec::context::Context as CodecContext;
-use ffmpeg::format::Pixel;
-use ffmpeg::software::scaling;
-use ffmpeg::{codec, encoder, format, frame, media, picture, Dictionary, Packet, Rational};
+use ffmpeg::format::{Pixel, Sample};
+use ffmpeg::software::{resampling, scaling};
+use ffmpeg::{
+    codec, color, encoder, ffi, format, frame, media, picture, ChannelLayout, Dictionary, Packet,
+    Rational,
+};
 
 use crate::cli::{Color, EncoderChoice, Options};
 use crate::mask::{self, Mask};
@@ -19,6 +25,7 @@ use crate::overlay::{self, ChromaMask, Range};
 use crate::rotate::Rotation;
 
 const MASK_CHROMA_LOG2: u32 = 1;
+const AUDIO_BITRATE: u64 = 192_000;
 
 pub struct Report {
     pub frames: u64,
@@ -33,6 +40,7 @@ pub struct Report {
     pub encoder: &'static str,
     pub font_size: f64,
     pub rotation: Rotation,
+    pub audio_rate: Option<u32>,
     pub output_bytes: u64,
 }
 
@@ -50,65 +58,60 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
     let mut ictx = format::input(&opts.input)
         .with_context(|| format!("opening input {}", opts.input.display()))?;
 
-    let (video_index, mut decoder, coded_width, coded_height, width, height, fps, range, rotation) = {
-        let stream = ictx
-            .streams()
-            .best(media::Type::Video)
-            .ok_or_else(|| anyhow!("{} has no video stream", opts.input.display()))?;
+    let geometry = inspect(&ictx, opts)?;
+    let InputGeometry {
+        video_index,
+        mut decoder,
+        source_fps,
+        in_time_base,
+        rotation,
+        sar,
+        width: source_width,
+        height: source_height,
+    } = geometry;
 
-        let mut decoder_ctx = CodecContext::from_parameters(stream.parameters())
-            .context("creating decoder")?;
-        // ffmpeg's command line decodes with frame threading by default; the
-        // library default is a single thread, which is ~5x slower here.
-        decoder_ctx.set_threading(codec::threading::Config {
-            kind: codec::threading::Type::Frame,
-            count: opts.threads,
-            ..Default::default()
-        });
-        let decoder = decoder_ctx
-            .decoder()
-            .video()
-            .context("opening video decoder")?;
-
-        let fps = pick_frame_rate(stream.avg_frame_rate(), stream.rate());
-        let range = match decoder.color_range() {
-            ffmpeg::color::Range::JPEG => Range::Pc,
-            _ => Range::Tv,
-        };
-        // Rotation metadata tells players to turn the coded frame upright.
-        // Burn the date into the upright orientation, like ffmpeg's autorotate.
-        let rotation = Rotation::from_stream(&stream);
-        let coded_width = decoder.width();
-        let coded_height = decoder.height();
-        let (width, height) = if rotation.swapped() {
-            (coded_height, coded_width)
-        } else {
-            (coded_width, coded_height)
-        };
-
-        (
-            stream.index(),
-            decoder,
-            coded_width,
-            coded_height,
-            width,
-            height,
-            fps,
-            range,
-            rotation,
-        )
-    };
-
-    if coded_width == 0 || coded_height == 0 {
+    if source_width == 0 || source_height == 0 {
         bail!("could not determine video dimensions");
     }
-    if width % 2 != 0 || height % 2 != 0 {
+    if source_width % 2 != 0 || source_height % 2 != 0 {
         bail!(
-            "unsupported {coded_width}x{coded_height} video: yuv420p output needs even dimensions"
+            "unsupported {source_width}x{source_height} video: yuv420p output needs even dimensions"
         );
     }
 
+    let fps = match opts.fps {
+        Some((numerator, denominator)) => Rational::new(
+            i32::try_from(numerator).context("fps numerator is too large")?,
+            i32::try_from(denominator).context("fps denominator is too large")?,
+        ),
+        None => source_fps,
+    };
     let time_base = Rational::new(fps.denominator(), fps.numerator());
+
+    let display = display_size(source_width, source_height, sar);
+    let canvas = resolve_canvas(display.0, display.1, opts.width, opts.height)?;
+    let rect = fit(display.0 as f64 / display.1.max(1) as f64, canvas);
+
+    // Every output is limited-range yuv420p so the whole library shares one
+    // pixel format, which `video-concat` needs for its stream-copy fast path.
+    // Full-range sources are mapped onto limited range by the scaler; the
+    // colour space stays the source's so HDR clips keep their tags.
+    let source_color = ColorInfo {
+        space: decoder.color_space(),
+        range: decoder.color_range(),
+        primaries: decoder.color_primaries(),
+        transfer: decoder.color_transfer_characteristic(),
+    };
+    let output_color = with_fallback(
+        ColorInfo {
+            space: source_color.space,
+            range: color::Range::MPEG,
+            ..source_color
+        },
+        canvas.width,
+        canvas.height,
+    );
+    let range = Range::Tv;
 
     // --------------------------------------------------------------- encoder
     let encoder_name = choose_encoder(&opts.encoder)?;
@@ -116,8 +119,8 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
 
     // ---------------------------------------------------------------- output
     let temp = temp_path(&opts.output)?;
-    let mut octx = format::output(&temp)
-        .with_context(|| format!("creating output {}", temp.display()))?;
+    let mut octx =
+        format::output(&temp).with_context(|| format!("creating output {}", temp.display()))?;
 
     let codec = encoder::find_by_name(encoder_name)
         .ok_or_else(|| anyhow!("encoder {encoder_name} is not available"))?;
@@ -125,12 +128,13 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
     let video_encoder = build_encoder(
         codec,
         encoder_name,
-        width,
-        height,
+        canvas.width,
+        canvas.height,
         fps,
         time_base,
         is_software,
         &decoder,
+        output_color,
         opts,
     )?;
 
@@ -146,7 +150,7 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
 
     // ------------------------------------------------------- stream copy map
     let mut copies: Vec<CopyStream> = Vec::new();
-    {
+    if opts.audio_rate.is_none() {
         for stream in ictx.streams() {
             if stream.index() == video_index {
                 continue;
@@ -173,7 +177,20 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
         }
     }
 
-    // -------------------------------------------------------------- metadata
+    // ----------------------------------------------------------------- audio
+    // Streams must exist before the header is written, so open the AAC encoder
+    // and add its stream here; packets are muxed once the loop starts.
+    let mut audio = match opts.audio_rate {
+        Some(rate) => Some(AudioNormalizer::new(
+            &mut octx,
+            &ictx,
+            rate,
+            audio_sample_limit(&ictx, rate),
+        )?),
+        None => None,
+    };
+
+    // --------------------------------------------------------------- metadata
     if opts.copy_metadata {
         let mut metadata = Dictionary::new();
         for (key, value) in ictx.metadata().iter() {
@@ -192,13 +209,14 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
 
     // ----------------------------------------------------------- overlay mask
     let font_bytes = match &opts.font {
-        Some(path) => fs::read(path)
-            .with_context(|| format!("reading font {}", path.display()))?,
+        Some(path) => fs::read(path).with_context(|| format!("reading font {}", path.display()))?,
         None => DEFAULT_FONT.to_vec(),
     };
     let font = mask::load_font(&font_bytes)?;
 
-    let font_size = ((width as f64 * width as f64 + height as f64 * height as f64).sqrt()
+    // The date is burned relative to the visible picture, not the canvas, so a
+    // pillarboxed portrait clip keeps the same margin as a full-frame one.
+    let font_size = (((rect.width as f64).powi(2) + (rect.height as f64).powi(2)).sqrt()
         / opts.font_size_divisor)
         .round();
     let text_mask = mask::render(&font, date_text, font_size as f32);
@@ -206,8 +224,8 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
         bail!("rendered overlay mask is empty");
     }
 
-    let dest_x = (width as f64 / opts.margin_divisor) as usize;
-    let dest_y = (height as f64 / opts.margin_divisor) as usize;
+    let dest_x = rect.x as usize + (rect.width as f64 / opts.margin_divisor) as usize;
+    let dest_y = rect.y as usize + (rect.height as f64 / opts.margin_divisor) as usize;
 
     let chroma = mask::chroma_mask(
         &text_mask,
@@ -232,14 +250,25 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
     };
 
     // ------------------------------------------------------------ frame loop
+    let mut canvas_frame = frame::Video::new(Pixel::YUV420P, canvas.width, canvas.height);
+    clear_canvas(&mut canvas_frame, output_color)?;
+
     let mut state = EncodeState {
         encoder: video_encoder,
-        scaler: None,
+        format_scaler: None,
+        format_key: None,
+        fit_scaler: None,
+        fit_key: None,
         converted: frame::Video::empty(),
-        next_pts: 0,
+        scaled: frame::Video::empty(),
+        canvas: canvas_frame,
+        rect,
+        clock: FrameClock::new(in_time_base, source_fps, time_base),
         out_index: video_out_index,
         time_base,
         rotation,
+        source_color,
+        output_color,
     };
     let mut timings = Timings::default();
     let mut decoded = frame::Video::empty();
@@ -258,13 +287,11 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
                     if result.is_err() {
                         break;
                     }
-                    process_frame(
-                        &mut decoded,
-                        &cfg,
-                        &mut state,
-                        &mut octx,
-                        &mut timings,
-                    )?;
+                    process_frame(&mut decoded, &cfg, &mut state, &mut octx, &mut timings)?;
+                }
+            } else if let Some(audio) = audio.as_mut() {
+                if audio.handles(index) {
+                    audio.push_packet(&packet, &mut octx, &mut timings)?;
                 }
             } else if let Some(copy) = copies.iter().find(|c| c.in_index == index) {
                 let mut packet = packet;
@@ -281,16 +308,24 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
                     .context("writing copied packet")?;
             }
 
-            if !opts.quiet && interactive && state.next_pts % 60 == 0 {
-                print_progress(state.next_pts, total_frames, started.elapsed());
+            if !opts.quiet
+                && interactive
+                && state.clock.next_pts > 0
+                && state.clock.next_pts % 60 == 0
+            {
+                print_progress(state.clock.next_pts, total_frames, started.elapsed());
             }
         }
 
-        // Flush the decoder, then the encoder.
+        // Flush the decoder, then the audio pipeline and the encoder.
         if decoder.send_eof().is_ok() {
             while decoder.receive_frame(&mut decoded).is_ok() {
                 process_frame(&mut decoded, &cfg, &mut state, &mut octx, &mut timings)?;
             }
+        }
+        if let Some(audio) = audio.as_mut() {
+            audio.flush_decoder(&mut octx, &mut timings)?;
+            audio.flush_resampler(&mut octx, &mut timings)?;
         }
         state.encoder.send_eof().ok();
         drain_encoder(
@@ -300,6 +335,13 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
             state.time_base,
             &mut timings,
         )?;
+        if let Some(audio) = audio.as_mut() {
+            // Keep audio exactly as long as the encoded video so concatenated
+            // clips never drift apart.
+            let target = samples_for_frames(state.clock.next_pts, fps, audio.rate);
+            audio.pad_to(target, &mut octx, &mut timings)?;
+            audio.finish(&mut octx, &mut timings)?;
+        }
         octx.write_trailer().context("writing output trailer")?;
         Ok(())
     })();
@@ -326,20 +368,321 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
     let output_bytes = fs::metadata(&opts.output).map(|m| m.len()).unwrap_or(0);
 
     Ok(Report {
-        frames: state.next_pts as u64,
+        frames: state.clock.next_pts as u64,
         elapsed,
         decode: timings.decode,
         overlay: timings.overlay,
         send: timings.send,
         receive: timings.receive,
         write: timings.write,
-        width,
-        height,
+        width: canvas.width,
+        height: canvas.height,
         encoder: encoder_name,
         font_size,
         rotation,
+        audio_rate: opts.audio_rate,
         output_bytes,
     })
+}
+
+// ------------------------------------------------------------------ geometry
+
+struct InputGeometry {
+    video_index: usize,
+    decoder: ffmpeg::codec::decoder::Video,
+    source_fps: Rational,
+    in_time_base: Rational,
+    rotation: Rotation,
+    sar: Rational,
+    width: u32,
+    height: u32,
+}
+
+fn inspect(ictx: &format::context::Input, opts: &Options) -> Result<InputGeometry> {
+    let stream = ictx
+        .streams()
+        .best(media::Type::Video)
+        .ok_or_else(|| anyhow!("{} has no video stream", opts.input.display()))?;
+
+    let mut decoder_ctx =
+        CodecContext::from_parameters(stream.parameters()).context("creating decoder")?;
+    // ffmpeg's command line decodes with frame threading by default; the
+    // library default is a single thread, which is ~5x slower here.
+    decoder_ctx.set_threading(codec::threading::Config {
+        kind: codec::threading::Type::Frame,
+        count: opts.threads,
+        ..Default::default()
+    });
+    let decoder = decoder_ctx
+        .decoder()
+        .video()
+        .context("opening video decoder")?;
+
+    let rotation = Rotation::from_stream(&stream);
+    let coded_width = decoder.width();
+    let coded_height = decoder.height();
+    let sar = normalize_sar(decoder.aspect_ratio());
+    let (width, height) = if rotation.swapped() {
+        (coded_height, coded_width)
+    } else {
+        (coded_width, coded_height)
+    };
+
+    Ok(InputGeometry {
+        video_index: stream.index(),
+        decoder,
+        source_fps: pick_frame_rate(stream.avg_frame_rate(), stream.rate()),
+        in_time_base: stream.time_base(),
+        rotation,
+        sar,
+        width,
+        height,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Size {
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+fn normalize_sar(sar: Rational) -> Rational {
+    if sar.numerator() > 0 && sar.denominator() > 0 {
+        sar
+    } else {
+        Rational::new(1, 1)
+    }
+}
+
+/// Upright, square-pixel dimensions (the display matrix is already applied).
+fn display_size(width: u32, height: u32, sar: Rational) -> (u32, u32) {
+    let scale = sar.numerator() as f64 / sar.denominator() as f64;
+    if scale > 1.0 {
+        ((width as f64 * scale).round() as u32, height)
+    } else if scale < 1.0 {
+        (width, (height as f64 / scale).round() as u32)
+    } else {
+        (width, height)
+    }
+}
+
+fn resolve_canvas(
+    display_width: u32,
+    display_height: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<Size> {
+    let aspect = display_width as f64 / display_height.max(1) as f64;
+    let size = match (width, height) {
+        (Some(width), Some(height)) => Size { width, height },
+        (Some(width), None) => Size {
+            width,
+            height: even_ceil(width as f64 / aspect.max(1e-6)),
+        },
+        (None, Some(height)) => Size {
+            width: even_ceil(height as f64 * aspect.max(1e-6)),
+            height,
+        },
+        (None, None) => Size {
+            width: even_ceil(display_width as f64),
+            height: even_ceil(display_height as f64),
+        },
+    };
+
+    if size.width < 2 || size.height < 2 {
+        bail!("canvas {}x{} is too small", size.width, size.height);
+    }
+    Ok(size)
+}
+
+/// Fit a source with the given display aspect ratio inside `canvas`, centred.
+fn fit(display_aspect: f64, canvas: Size) -> Rect {
+    let canvas_aspect = canvas.width as f64 / canvas.height as f64;
+    let (width, height) = if display_aspect >= canvas_aspect {
+        (
+            canvas.width,
+            even_floor(canvas.width as f64 / display_aspect.max(1e-6)),
+        )
+    } else {
+        (
+            even_floor(canvas.height as f64 * display_aspect.max(1e-6)),
+            canvas.height,
+        )
+    };
+    let width = width.clamp(2, canvas.width);
+    let height = height.clamp(2, canvas.height);
+    Rect {
+        x: even_floor((canvas.width - width) as f64 / 2.0),
+        y: even_floor((canvas.height - height) as f64 / 2.0),
+        width,
+        height,
+    }
+}
+
+fn even_floor(value: f64) -> u32 {
+    (value.max(0.0).round() as u32) & !1
+}
+
+fn even_ceil(value: f64) -> u32 {
+    ((value.max(0.0).ceil() as u32) + 1) & !1
+}
+
+/// Reset the canvas to black so letterbox bars stay clean. The canvas is only
+/// cleared once: the picture rect never moves during a run.
+fn clear_canvas(frame: &mut frame::Video, color: ColorInfo) -> Result<()> {
+    unsafe {
+        if ffi::av_frame_make_writable(frame.as_mut_ptr()) < 0 {
+            bail!("could not make canvas frame writable");
+        }
+    }
+    let black = if color.range == color::Range::JPEG {
+        0
+    } else {
+        16
+    };
+    for plane in 0..3 {
+        let length = frame.stride(plane) * frame.plane_height(plane) as usize;
+        frame.data_mut(plane)[..length].fill(if plane == 0 { black } else { 128 });
+    }
+    set_frame_color(frame, color);
+    Ok(())
+}
+
+/// Source colour tags, using sensible defaults when the stream leaves them
+/// unspecified. HD footage defaults to BT.709, SD to BT.470BG.
+#[derive(Clone, Copy, Debug)]
+struct ColorInfo {
+    space: color::Space,
+    range: color::Range,
+    primaries: color::Primaries,
+    transfer: color::TransferCharacteristic,
+}
+
+fn with_fallback(color: ColorInfo, width: u32, height: u32) -> ColorInfo {
+    let hd = width >= 1280 || height >= 720;
+    ColorInfo {
+        space: if color.space == color::Space::Unspecified {
+            if hd {
+                color::Space::BT709
+            } else {
+                color::Space::BT470BG
+            }
+        } else {
+            color.space
+        },
+        range: if color.range == color::Range::Unspecified {
+            color::Range::MPEG
+        } else {
+            color.range
+        },
+        primaries: if color.primaries == color::Primaries::Unspecified {
+            color::Primaries::BT709
+        } else {
+            color.primaries
+        },
+        transfer: if color.transfer == color::TransferCharacteristic::Unspecified {
+            color::TransferCharacteristic::BT709
+        } else {
+            color.transfer
+        },
+    }
+}
+
+fn set_frame_color(frame: &mut frame::Video, color: ColorInfo) {
+    frame.set_color_space(color.space);
+    frame.set_color_range(color.range);
+    frame.set_color_primaries(color.primaries);
+    frame.set_color_transfer_characteristic(color.transfer);
+}
+
+/// Prefer per-frame metadata from the decoder, falling back to probe metadata.
+fn source_color(frame: &frame::Video, probed: ColorInfo, width: u32, height: u32) -> ColorInfo {
+    let mut probed = probed;
+    if matches!(
+        frame.format(),
+        Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P | Pixel::YUVJ440P | Pixel::YUVJ411P
+    ) {
+        probed.range = color::Range::JPEG;
+    }
+    with_fallback(
+        ColorInfo {
+            space: if frame.color_space() == color::Space::Unspecified {
+                probed.space
+            } else {
+                frame.color_space()
+            },
+            range: if frame.color_range() == color::Range::Unspecified {
+                probed.range
+            } else {
+                frame.color_range()
+            },
+            primaries: if frame.color_primaries() == color::Primaries::Unspecified {
+                probed.primaries
+            } else {
+                frame.color_primaries()
+            },
+            transfer: if frame.color_transfer_characteristic()
+                == color::TransferCharacteristic::Unspecified
+            {
+                probed.transfer
+            } else {
+                frame.color_transfer_characteristic()
+            },
+        },
+        width,
+        height,
+    )
+}
+
+/// Make swscale convert between source and project colour matrices/ranges.
+fn configure_scaler(
+    context: &mut scaling::Context,
+    source: ColorInfo,
+    destination: ColorInfo,
+) -> Result<()> {
+    unsafe {
+        let inverse = coefficients(source.space);
+        let forward = coefficients(destination.space);
+        if inverse.is_null() || forward.is_null() {
+            bail!("this ffmpeg build has no colour conversion coefficients");
+        }
+        const NEUTRAL: i32 = 1 << 16;
+        let result = ffi::sws_setColorspaceDetails(
+            context.as_mut_ptr(),
+            inverse,
+            range_flag(source.range),
+            forward,
+            range_flag(destination.range),
+            NEUTRAL,
+            NEUTRAL,
+            NEUTRAL,
+        );
+        if result < 0 {
+            bail!("could not configure colour conversion ({result})");
+        }
+    }
+    Ok(())
+}
+
+fn coefficients(space: color::Space) -> *const i32 {
+    let mut space = space;
+    if space == color::Space::Unspecified || space == color::Space::BT2020CL {
+        space = color::Space::BT709;
+    }
+    let raw: ffi::AVColorSpace = space.into();
+    unsafe { ffi::sws_getCoefficients(raw as i32) }
+}
+
+fn range_flag(range: color::Range) -> i32 {
+    i32::from(range == color::Range::JPEG)
 }
 
 // ---------------------------------------------------------------------- state
@@ -352,12 +695,75 @@ struct CopyStream {
 
 struct EncodeState {
     encoder: ffmpeg::codec::encoder::video::Encoder,
-    scaler: Option<scaling::Context>,
+    format_scaler: Option<scaling::Context>,
+    format_key: Option<(Pixel, u32, u32)>,
+    fit_scaler: Option<scaling::Context>,
+    fit_key: Option<(Pixel, u32, u32)>,
     converted: frame::Video,
-    next_pts: i64,
+    scaled: frame::Video,
+    canvas: frame::Video,
+    rect: Rect,
+    clock: FrameClock,
     out_index: usize,
     time_base: Rational,
     rotation: Rotation,
+    source_color: ColorInfo,
+    output_color: ColorInfo,
+}
+
+/// Maps decoded presentation timestamps onto a fixed output frame rate.
+///
+/// Frames whose timestamps land between output slots are duplicated, and
+/// frames that arrive faster than the output rate are dropped, which is what
+/// an editor's frame-rate conform does. Files without timestamps fall back to
+/// the frame counter at the source rate.
+struct FrameClock {
+    first_pts: Option<i64>,
+    frame_index: i64,
+    next_pts: i64,
+    in_time_base: Rational,
+    fallback_time_base: Rational,
+    out_time_base: Rational,
+    max_jump: i64,
+}
+
+impl FrameClock {
+    fn new(in_time_base: Rational, source_fps: Rational, out_time_base: Rational) -> Self {
+        let fallback_time_base = if source_fps.numerator() > 0 && source_fps.denominator() > 0 {
+            Rational::new(source_fps.denominator(), source_fps.numerator())
+        } else {
+            out_time_base
+        };
+        let out_fps = if out_time_base.numerator() > 0 {
+            out_time_base.denominator() as f64 / out_time_base.numerator() as f64
+        } else {
+            30.0
+        };
+        FrameClock {
+            first_pts: None,
+            frame_index: 0,
+            next_pts: 0,
+            in_time_base,
+            fallback_time_base,
+            out_time_base,
+            max_jump: (out_fps * 60.0).round().max(1.0) as i64,
+        }
+    }
+
+    /// Output frame index the decoded frame belongs at. A corrupt timestamp
+    /// cannot make the encoder emit more than a minute of duplicates.
+    fn target(&mut self, timestamp: Option<i64>) -> i64 {
+        let index = self.frame_index;
+        self.frame_index += 1;
+        let target = match timestamp {
+            Some(ticks) => {
+                let first = *self.first_pts.get_or_insert(ticks);
+                rescale(ticks - first, self.in_time_base, self.out_time_base)
+            }
+            None => rescale(index, self.fallback_time_base, self.out_time_base),
+        };
+        target.min(self.next_pts + self.max_jump)
+    }
 }
 
 struct OverlayConfig {
@@ -373,11 +779,16 @@ struct OverlayConfig {
 struct Timings {
     decode: Duration,
     overlay: Duration,
+    scale: Duration,
     send: Duration,
     receive: Duration,
     write: Duration,
+    audio: Duration,
+    audio_send: Duration,
+    audio_write: Duration,
 }
 
+// --------------------------------------------------------------------- video
 
 fn process_frame(
     decoded: &mut frame::Video,
@@ -386,39 +797,83 @@ fn process_frame(
     octx: &mut format::context::Output,
     timings: &mut Timings,
 ) -> Result<()> {
-    let pts = state.next_pts;
-    state.next_pts += 1;
+    let target = state.clock.target(decoded.timestamp());
 
-    // Normalize to 8-bit 4:2:0. `yuvj420p` has the same memory layout as
-    // `yuv420p`; only the range tag differs, which the encoder carries.
+    while state.clock.next_pts <= target {
+        render_frame(decoded, cfg, state, timings)?;
+
+        let pts = state.clock.next_pts;
+        state.clock.next_pts += 1;
+        state.canvas.set_pts(Some(pts));
+        state.canvas.set_kind(picture::Type::None);
+
+        let now = Instant::now();
+        state
+            .encoder
+            .send_frame(&state.canvas)
+            .context("submitting frame to encoder")?;
+        timings.send += now.elapsed();
+
+        drain_encoder(
+            &mut state.encoder,
+            octx,
+            state.out_index,
+            state.time_base,
+            timings,
+        )?;
+    }
+    Ok(())
+}
+
+/// Normalize the decoded frame, fit it into the canvas rect and burn the date.
+fn render_frame(
+    decoded: &mut frame::Video,
+    cfg: &OverlayConfig,
+    state: &mut EncodeState,
+    timings: &mut Timings,
+) -> Result<()> {
+    // Normalize to 8-bit 4:2:0, keeping the source colour tags so the scaler
+    // can convert to the project's limited-range output below.
     let source_format = decoded.format();
+    let decoded_color = source_color(
+        decoded,
+        state.source_color,
+        decoded.width(),
+        decoded.height(),
+    );
     let normalized: &mut frame::Video = match source_format {
-        Pixel::YUV420P => decoded,
-        Pixel::YUVJ420P => {
-            decoded.set_format(Pixel::YUV420P);
+        Pixel::YUV420P | Pixel::YUVJ420P => {
+            if source_format == Pixel::YUVJ420P {
+                // `yuvj420p` is `yuv420p` with a full-range tag: same layout.
+                decoded.set_format(Pixel::YUV420P);
+            }
             decoded
         }
         _ => {
-            if state.scaler.is_none() {
-                state.scaler = Some(
-                    scaling::Context::get(
-                        source_format,
-                        decoded.width(),
-                        decoded.height(),
-                        Pixel::YUV420P,
-                        decoded.width(),
-                        decoded.height(),
-                        scaling::Flags::FAST_BILINEAR,
-                    )
-                    .context("creating scaler")?,
-                );
+            let key = Some((source_format, decoded.width(), decoded.height()));
+            if state.format_key != key {
+                let mut scaler = scaling::Context::get(
+                    source_format,
+                    decoded.width(),
+                    decoded.height(),
+                    Pixel::YUV420P,
+                    decoded.width(),
+                    decoded.height(),
+                    scaling::Flags::BICUBIC | scaling::Flags::ACCURATE_RND,
+                )
+                .context("creating format converter")?;
+                configure_scaler(&mut scaler, decoded_color, decoded_color)?;
+                state.format_scaler = Some(scaler);
+                state.format_key = key;
             }
+            let now = Instant::now();
             state
-                .scaler
+                .format_scaler
                 .as_mut()
                 .unwrap()
                 .run(decoded, &mut state.converted)
                 .context("converting frame to yuv420p")?;
+            timings.scale += now.elapsed();
             &mut state.converted
         }
     };
@@ -426,12 +881,59 @@ fn process_frame(
     let mut upright = state.rotation.apply(normalized)?;
     let work: &mut frame::Video = upright.as_mut().unwrap_or(normalized);
 
-    work.set_pts(Some(pts));
-    work.set_kind(picture::Type::None);
+    let fit_key = Some((work.format(), work.width(), work.height()));
+    if state.fit_key != fit_key {
+        let mut scaler = scaling::Context::get(
+            work.format(),
+            work.width(),
+            work.height(),
+            Pixel::YUV420P,
+            state.rect.width,
+            state.rect.height,
+            scaling::Flags::LANCZOS | scaling::Flags::ACCURATE_RND,
+        )
+        .context("creating scaler")?;
+        let work_color = source_color(work, state.source_color, work.width(), work.height());
+        configure_scaler(&mut scaler, work_color, state.output_color)?;
+        state.fit_scaler = Some(scaler);
+        state.fit_key = fit_key;
+    }
+    let now = Instant::now();
+    state
+        .fit_scaler
+        .as_mut()
+        .unwrap()
+        .run(work, &mut state.scaled)
+        .context("scaling frame to canvas")?;
+    set_frame_color(&mut state.scaled, state.output_color);
+    timings.scale += now.elapsed();
+
+    let rect = state.rect;
+    unsafe {
+        if ffi::av_frame_make_writable(state.canvas.as_mut_ptr()) < 0 {
+            bail!("could not make canvas frame writable");
+        }
+    }
+    for plane in 0..3 {
+        let width = state.scaled.plane_width(plane) as usize;
+        let height = state.scaled.plane_height(plane) as usize;
+        let src_stride = state.scaled.stride(plane);
+        let dst_stride = state.canvas.stride(plane);
+        let divisor = if plane == 0 { 1 } else { 2 };
+        let dst_x = (rect.x / divisor) as usize;
+        let dst_y = (rect.y / divisor) as usize;
+        let src = state.scaled.data(plane);
+        let dst = state.canvas.data_mut(plane);
+        for row in 0..height {
+            let from = row * src_stride;
+            let to = (dst_y + row) * dst_stride + dst_x;
+            dst[to..to + width].copy_from_slice(&src[from..from + width]);
+        }
+    }
 
     let now = Instant::now();
     overlay::apply(
-        work,
+        &mut state.canvas,
         &cfg.mask,
         &cfg.chroma,
         cfg.dest_x,
@@ -440,21 +942,7 @@ fn process_frame(
         cfg.white,
     );
     timings.overlay += now.elapsed();
-
-    let now = Instant::now();
-    state
-        .encoder
-        .send_frame(work)
-        .context("submitting frame to encoder")?;
-    timings.send += now.elapsed();
-
-    drain_encoder(
-        &mut state.encoder,
-        octx,
-        state.out_index,
-        state.time_base,
-        timings,
-    )
+    Ok(())
 }
 
 fn drain_encoder(
@@ -493,11 +981,505 @@ fn drain_encoder(
     Ok(())
 }
 
+// --------------------------------------------------------------------- audio
+
+struct AudioNormalizer {
+    decoder: Option<(usize, ffmpeg::codec::decoder::Audio)>,
+    encoder: ffmpeg::codec::encoder::audio::Encoder,
+    out_index: usize,
+    rate: u32,
+    time_base: Rational,
+    resampler: Option<Resampler>,
+    buffer: AudioSamples,
+    filled: i64,
+    limit: i64,
+    next_pts: i64,
+}
+
+struct Resampler {
+    context: resampling::Context,
+    in_format: Sample,
+    in_layout_bits: u64,
+    in_channels: u16,
+    in_rate: u32,
+}
+
+struct AudioSamples {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    frame_size: usize,
+}
+
+impl AudioSamples {
+    fn append(&mut self, frame: &frame::Audio, count: usize) {
+        self.left.extend_from_slice(&frame.plane::<f32>(0)[..count]);
+        if frame.channels() > 1 {
+            self.right
+                .extend_from_slice(&frame.plane::<f32>(1)[..count]);
+        } else {
+            self.right.resize(self.left.len(), 0.0);
+        }
+    }
+
+    fn pad(&mut self, count: usize) {
+        self.left.resize(self.left.len() + count, 0.0);
+        self.right.resize(self.right.len() + count, 0.0);
+    }
+}
+
+impl AudioNormalizer {
+    fn new(
+        octx: &mut format::context::Output,
+        ictx: &format::context::Input,
+        rate: u32,
+        limit: i64,
+    ) -> Result<Self> {
+        let codec = encoder::find_by_name("aac")
+            .ok_or_else(|| anyhow!("this ffmpeg build has no AAC encoder"))?;
+        let time_base = Rational::new(1, rate as i32);
+        let mut audio_ctx = CodecContext::new_with_codec(codec).encoder().audio()?;
+        audio_ctx.set_rate(rate as i32);
+        audio_ctx.set_format(Sample::F32(format::sample::Type::Planar));
+        audio_ctx.set_channel_layout(ChannelLayout::STEREO);
+        audio_ctx.set_time_base(time_base);
+        audio_ctx.set_bit_rate(AUDIO_BITRATE as usize);
+        let encoder = audio_ctx
+            .open_as_with(codec, Dictionary::new())
+            .context("opening AAC encoder")?;
+        let frame_size = encoder.frame_size().max(1) as usize;
+
+        let out_index;
+        {
+            let mut stream = octx.add_stream(codec).context("adding audio stream")?;
+            stream.set_time_base(time_base);
+            stream.set_parameters(&encoder);
+            out_index = stream.index();
+        }
+
+        let decoder = match ictx.streams().best(media::Type::Audio) {
+            Some(stream) => {
+                let index = stream.index();
+                let ctx = CodecContext::from_parameters(stream.parameters())
+                    .context("creating audio decoder")?;
+                let decoder = ctx.decoder().audio().context("opening audio decoder")?;
+                Some((index, decoder))
+            }
+            None => None,
+        };
+
+        Ok(AudioNormalizer {
+            decoder,
+            encoder,
+            out_index,
+            rate,
+            time_base,
+            resampler: None,
+            buffer: AudioSamples {
+                left: Vec::new(),
+                right: Vec::new(),
+                frame_size,
+            },
+            filled: 0,
+            limit,
+            next_pts: 0,
+        })
+    }
+
+    fn handles(&self, index: usize) -> bool {
+        self.decoder
+            .as_ref()
+            .map(|(audio_index, _)| *audio_index == index)
+            .unwrap_or(false)
+    }
+
+    fn push_packet(
+        &mut self,
+        packet: &Packet,
+        octx: &mut format::context::Output,
+        timings: &mut Timings,
+    ) -> Result<()> {
+        if let Some((_, decoder)) = self.decoder.as_mut() {
+            let now = Instant::now();
+            let _ = decoder.send_packet(packet);
+            timings.decode += now.elapsed();
+        }
+        loop {
+            let mut decoded = frame::Audio::empty();
+            let received = match self.decoder.as_mut() {
+                Some((_, decoder)) => {
+                    let now = Instant::now();
+                    let ok = decoder.receive_frame(&mut decoded).is_ok();
+                    timings.decode += now.elapsed();
+                    ok
+                }
+                None => false,
+            };
+            if !received {
+                break;
+            }
+            self.push_frame(&decoded, octx, timings)?;
+        }
+        Ok(())
+    }
+
+    fn flush_decoder(
+        &mut self,
+        octx: &mut format::context::Output,
+        timings: &mut Timings,
+    ) -> Result<()> {
+        if let Some((_, decoder)) = self.decoder.as_mut() {
+            decoder.send_eof().ok();
+        }
+        loop {
+            let mut decoded = frame::Audio::empty();
+            let received = match self.decoder.as_mut() {
+                Some((_, decoder)) => decoder.receive_frame(&mut decoded).is_ok(),
+                None => false,
+            };
+            if !received {
+                break;
+            }
+            self.push_frame(&decoded, octx, timings)?;
+        }
+        Ok(())
+    }
+
+    fn push_frame(
+        &mut self,
+        decoded: &frame::Audio,
+        octx: &mut format::context::Output,
+        timings: &mut Timings,
+    ) -> Result<()> {
+        if self.filled >= self.limit {
+            return Ok(());
+        }
+        self.ensure_resampler(decoded, octx, timings)?;
+
+        let mut output = self.make_output(decoded.samples());
+        let now = Instant::now();
+        if self
+            .resampler
+            .as_mut()
+            .unwrap()
+            .context
+            .run(decoded, &mut output)
+            .is_ok()
+        {
+            timings.audio += now.elapsed();
+            return self.append_output(&output, octx, timings);
+        }
+
+        // The decoder changed parameters the frame does not advertise.
+        self.flush_resampler(octx, timings)?;
+        self.rebuild_resampler(decoded)?;
+        output = self.make_output(decoded.samples());
+        let now = Instant::now();
+        match self
+            .resampler
+            .as_mut()
+            .unwrap()
+            .context
+            .run(decoded, &mut output)
+        {
+            Ok(_) => {
+                timings.audio += now.elapsed();
+                self.append_output(&output, octx, timings)
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: dropping audio frame due to resample error ({error:?}); format={:?} rate={} channels={}",
+                    decoded.format(),
+                    decoded.rate(),
+                    decoded.channels(),
+                );
+                // Dropping one frame is better than aborting the whole file;
+                // missing audio is padded with silence at the end.
+                Ok(())
+            }
+        }
+    }
+
+    fn make_output(&self, in_samples: usize) -> frame::Audio {
+        let capacity = (in_samples as u64 * self.rate as u64
+            / self
+                .resampler
+                .as_ref()
+                .map(|r| r.in_rate.max(1))
+                .unwrap_or(self.rate) as u64
+            + 512) as usize;
+        frame::Audio::new(
+            Sample::F32(format::sample::Type::Planar),
+            capacity.max(1),
+            ChannelLayout::STEREO,
+        )
+    }
+
+    fn ensure_resampler(
+        &mut self,
+        decoded: &frame::Audio,
+        octx: &mut format::context::Output,
+        timings: &mut Timings,
+    ) -> Result<()> {
+        let (layout, layout_bits, channels) =
+            normalize_layout(decoded.channel_layout(), decoded.channels());
+        let format = decoded.format();
+        let rate = if decoded.rate() > 0 {
+            decoded.rate()
+        } else {
+            self.rate
+        };
+
+        let same = self
+            .resampler
+            .as_ref()
+            .map(|r| {
+                r.in_format == format
+                    && r.in_layout_bits == layout_bits
+                    && r.in_channels == channels
+                    && r.in_rate == rate
+            })
+            .unwrap_or(false);
+        if same {
+            return Ok(());
+        }
+
+        // Flush buffered samples before switching formats mid-stream.
+        self.flush_resampler(octx, timings)?;
+        self.resampler = Some(Resampler {
+            context: make_resampler(format, layout, rate, self.rate)?,
+            in_format: format,
+            in_layout_bits: layout_bits,
+            in_channels: channels,
+            in_rate: rate,
+        });
+        Ok(())
+    }
+
+    fn rebuild_resampler(&mut self, decoded: &frame::Audio) -> Result<()> {
+        let (layout, layout_bits, channels) =
+            normalize_layout(decoded.channel_layout(), decoded.channels());
+        let format = decoded.format();
+        let rate = if decoded.rate() > 0 {
+            decoded.rate()
+        } else {
+            self.rate
+        };
+        self.resampler = Some(Resampler {
+            context: make_resampler(format, layout, rate, self.rate)?,
+            in_format: format,
+            in_layout_bits: layout_bits,
+            in_channels: channels,
+            in_rate: rate,
+        });
+        Ok(())
+    }
+
+    fn flush_resampler(
+        &mut self,
+        octx: &mut format::context::Output,
+        timings: &mut Timings,
+    ) -> Result<()> {
+        if let Some(resampler) = self.resampler.as_mut() {
+            let mut output = frame::Audio::new(
+                Sample::F32(format::sample::Type::Planar),
+                8192,
+                ChannelLayout::STEREO,
+            );
+            let _ = resampler.context.flush(&mut output);
+            if output.samples() > 0 {
+                self.append_output(&output, octx, timings)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_output(
+        &mut self,
+        output: &frame::Audio,
+        octx: &mut format::context::Output,
+        timings: &mut Timings,
+    ) -> Result<()> {
+        let remaining = (self.limit - self.filled).max(0) as usize;
+        let samples = output.samples().min(remaining);
+        if samples == 0 {
+            return Ok(());
+        }
+        self.buffer.append(output, samples);
+        self.filled += samples as i64;
+        self.drain(octx, timings)
+    }
+
+    fn drain(&mut self, octx: &mut format::context::Output, timings: &mut Timings) -> Result<()> {
+        while self.buffer.left.len() >= self.buffer.frame_size {
+            let frame_size = self.buffer.frame_size;
+            let mut output = frame::Audio::new(
+                Sample::F32(format::sample::Type::Planar),
+                frame_size,
+                ChannelLayout::STEREO,
+            );
+            output
+                .plane_mut::<f32>(0)
+                .copy_from_slice(&self.buffer.left[..frame_size]);
+            output
+                .plane_mut::<f32>(1)
+                .copy_from_slice(&self.buffer.right[..frame_size]);
+            self.buffer.left.drain(..frame_size);
+            self.buffer.right.drain(..frame_size);
+
+            output.set_pts(Some(self.next_pts));
+            self.next_pts += frame_size as i64;
+            let now = Instant::now();
+            self.encoder
+                .send_frame(&output)
+                .context("submitting audio frame to encoder")?;
+            timings.audio_send += now.elapsed();
+            drain_audio_encoder(
+                &mut self.encoder,
+                octx,
+                self.out_index,
+                self.time_base,
+                timings,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Pad with silence so each clip's audio lasts exactly as long as its video.
+    fn pad_to(
+        &mut self,
+        target: i64,
+        octx: &mut format::context::Output,
+        timings: &mut Timings,
+    ) -> Result<()> {
+        if self.filled < target {
+            self.buffer.pad((target - self.filled) as usize);
+            self.filled = target;
+            self.drain(octx, timings)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, octx: &mut format::context::Output, timings: &mut Timings) -> Result<()> {
+        // AAC encoders need full frames; zero-pad the tail instead of silently
+        // dropping up to one frame of samples.
+        let pending = self.buffer.left.len();
+        let frame_size = self.buffer.frame_size;
+        if pending % frame_size != 0 {
+            self.buffer.pad(frame_size - pending % frame_size);
+            self.drain(octx, timings)?;
+        }
+        self.encoder.send_eof().ok();
+        drain_audio_encoder(
+            &mut self.encoder,
+            octx,
+            self.out_index,
+            self.time_base,
+            timings,
+        )
+    }
+}
+
+fn drain_audio_encoder(
+    encoder: &mut ffmpeg::codec::encoder::audio::Encoder,
+    octx: &mut format::context::Output,
+    out_index: usize,
+    encoder_time_base: Rational,
+    timings: &mut Timings,
+) -> Result<()> {
+    let output_time_base = octx
+        .stream(out_index)
+        .map(|stream| stream.time_base())
+        .unwrap_or(encoder_time_base);
+
+    let mut packet = Packet::empty();
+    loop {
+        let now = Instant::now();
+        let result = encoder.receive_packet(&mut packet);
+        timings.audio_write += now.elapsed();
+        match result {
+            Ok(()) => {
+                packet.set_stream(out_index);
+                packet.rescale_ts(encoder_time_base, output_time_base);
+                packet
+                    .write_interleaved(octx)
+                    .context("writing encoded audio packet")?;
+            }
+            Err(error) if error == ffmpeg::Error::Eof || is_again(error) => break,
+            Err(error) => bail!("audio encoder failed: {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn normalize_layout(layout: ChannelLayout, channels: u16) -> (ChannelLayout, u64, u16) {
+    let channels = if channels > 0 {
+        channels
+    } else if !layout.is_empty() && layout.channels() > 0 {
+        layout.channels() as u16
+    } else {
+        2
+    };
+    let layout = if layout.is_empty() || layout.channels() <= 0 {
+        ChannelLayout::default(channels as i32)
+    } else {
+        layout
+    };
+    let bits = layout.bits();
+    let channels = layout.channels().max(0) as u16;
+    (layout, bits, channels)
+}
+
+fn make_resampler(
+    in_format: Sample,
+    in_layout: ChannelLayout,
+    in_rate: u32,
+    out_rate: u32,
+) -> Result<resampling::Context> {
+    resampling::Context::get(
+        in_format,
+        in_layout,
+        in_rate.max(1),
+        Sample::F32(format::sample::Type::Planar),
+        ChannelLayout::STEREO,
+        out_rate,
+    )
+    .context("creating audio resampler")
+}
+
+fn audio_sample_limit(ictx: &format::context::Input, rate: u32) -> i64 {
+    let duration = ictx.duration();
+    if duration <= 0 {
+        return i64::MAX / 4;
+    }
+    let seconds = duration as f64 / f64::from(ffi::AV_TIME_BASE);
+    (seconds * rate as f64).round() as i64
+}
+
+fn samples_for_frames(frames: i64, fps: Rational, rate: u32) -> i64 {
+    if fps.numerator() <= 0 || frames <= 0 {
+        return 0;
+    }
+    let value = frames as i128 * fps.denominator() as i128 * rate as i128;
+    let denominator = fps.numerator() as i128;
+    ((value + denominator / 2) / denominator) as i64
+}
+
 fn is_again(error: ffmpeg::Error) -> bool {
     error
         == ffmpeg::Error::Other {
             errno: ffmpeg::error::EAGAIN,
         }
+}
+
+fn rescale(ticks: i64, from: Rational, to: Rational) -> i64 {
+    if from.numerator() == 0
+        || from.denominator() == 0
+        || to.numerator() == 0
+        || to.denominator() == 0
+    {
+        return ticks;
+    }
+    unsafe { ffi::av_rescale_q(ticks, from.into(), to.into()) }
 }
 
 // -------------------------------------------------------------------- encoder
@@ -561,6 +1543,7 @@ fn build_encoder(
     time_base: Rational,
     software: bool,
     decoder: &ffmpeg::codec::decoder::Video,
+    output_color: ColorInfo,
     opts: &Options,
 ) -> Result<ffmpeg::codec::encoder::video::Encoder> {
     let mut video = CodecContext::new_with_codec(codec).encoder().video()?;
@@ -572,19 +1555,26 @@ fn build_encoder(
     video.set_max_b_frames(0);
     video.set_gop(gop_size(fps));
 
-    let aspect = decoder.aspect_ratio();
-    if aspect.numerator() > 0 && aspect.denominator() > 0 {
-        video.set_aspect_ratio(aspect);
-    }
-
-    video.set_colorspace(decoder.color_space());
-    let color_range = match decoder.color_range() {
-        ffmpeg::color::Range::JPEG => ffmpeg::color::Range::JPEG,
-        _ => ffmpeg::color::Range::MPEG,
+    // A fixed canvas is square-pixel; otherwise keep the source aspect so
+    // anamorphic footage still displays correctly.
+    let aspect = if opts.width.is_some() || opts.height.is_some() {
+        Rational::new(1, 1)
+    } else {
+        let aspect = decoder.aspect_ratio();
+        if aspect.numerator() > 0 && aspect.denominator() > 0 {
+            aspect
+        } else {
+            Rational::new(1, 1)
+        }
     };
-    video.set_color_range(color_range);
-    video.set_color_primaries(decoder.color_primaries());
-    video.set_color_transfer_characteristic(decoder.color_transfer_characteristic());
+    video.set_aspect_ratio(aspect);
+
+    video.set_colorspace(output_color.space);
+    // The pipeline converts full-range input to limited range, so the encoded
+    // stream is always plain yuv420p, never the yuvj420p alias.
+    video.set_color_range(output_color.range);
+    video.set_color_primaries(output_color.primaries);
+    video.set_color_transfer_characteristic(output_color.transfer);
 
     let mut options = Dictionary::new();
 
@@ -635,7 +1625,7 @@ fn estimate_frames(ictx: &format::context::Input, fps: Rational) -> Option<u64> 
     if duration <= 0 {
         return None;
     }
-    let seconds = duration as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE);
+    let seconds = duration as f64 / f64::from(ffi::AV_TIME_BASE);
     let fps = fps.numerator() as f64 / fps.denominator() as f64;
     Some((seconds * fps).round() as u64)
 }
@@ -678,8 +1668,124 @@ fn temp_path(output: &Path) -> Result<PathBuf> {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "output".into());
-    Ok(output.with_file_name(format!(".{stem}.{}.partial.{extension}", std::process::id())))
+    Ok(output.with_file_name(format!(
+        ".{stem}.{}.partial.{extension}",
+        std::process::id()
+    )))
 }
 
 /// Embedded so the binary stays self contained; override with `--font`.
 const DEFAULT_FONT: &[u8] = include_bytes!("../fonts/B612Mono-Regular.ttf");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size(width: u32, height: u32) -> Size {
+        Size { width, height }
+    }
+
+    #[test]
+    fn portrait_is_pillarboxed_in_a_landscape_canvas() {
+        let canvas = size(1920, 1080);
+        let rect = fit(1080.0 / 1920.0, canvas);
+        assert_eq!(
+            rect,
+            Rect {
+                x: 656,
+                y: 0,
+                width: 608,
+                height: 1080
+            }
+        );
+    }
+
+    #[test]
+    fn landscape_fills_a_landscape_canvas() {
+        let canvas = size(1920, 1080);
+        let rect = fit(16.0 / 9.0, canvas);
+        assert_eq!(
+            rect,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            }
+        );
+    }
+
+    #[test]
+    fn rects_stay_even_for_chroma() {
+        let canvas = size(1920, 1080);
+        for aspect in [9.0 / 16.0, 4.0 / 3.0, 16.0 / 9.0, 1.0] {
+            let rect = fit(aspect, canvas);
+            assert_eq!(rect.width % 2, 0);
+            assert_eq!(rect.height % 2, 0);
+            assert_eq!(rect.x % 2, 0);
+            assert_eq!(rect.y % 2, 0);
+        }
+    }
+
+    #[test]
+    fn canvas_follows_the_source_when_not_configured() {
+        assert_eq!(
+            resolve_canvas(1080, 1920, None, None).unwrap(),
+            size(1080, 1920)
+        );
+        assert_eq!(
+            resolve_canvas(1080, 1920, Some(1920), None).unwrap(),
+            size(1920, 3414)
+        );
+        assert_eq!(
+            resolve_canvas(1080, 1920, None, Some(1080)).unwrap(),
+            size(608, 1080)
+        );
+    }
+
+    fn clock() -> FrameClock {
+        // 1/30000 time base at 29.97 fps in and out.
+        FrameClock::new(
+            Rational::new(1, 30000),
+            Rational::new(30000, 1001),
+            Rational::new(1001, 30000),
+        )
+    }
+
+    #[test]
+    fn timestamps_map_onto_output_slots() {
+        let mut clock = clock();
+        // First frame anchors at zero.
+        assert_eq!(clock.target(Some(30000)), 0);
+        clock.next_pts = 1;
+        assert_eq!(clock.target(Some(31001)), 1);
+        clock.next_pts = 2;
+        assert_eq!(clock.target(Some(32002)), 2);
+    }
+
+    #[test]
+    fn duplicate_timestamps_are_dropped() {
+        let mut clock = clock();
+        assert_eq!(clock.target(Some(0)), 0);
+        clock.next_pts = 1;
+        assert_eq!(clock.target(Some(0)), 0);
+        clock.next_pts = 1;
+    }
+
+    #[test]
+    fn missing_timestamps_use_the_source_rate() {
+        let mut clock = clock();
+        assert_eq!(clock.target(None), 0);
+        clock.next_pts = 1;
+        assert_eq!(clock.target(None), 1);
+    }
+
+    #[test]
+    fn sample_targets_follow_the_frame_rate() {
+        assert_eq!(samples_for_frames(30, Rational::new(30, 1), 48_000), 48_000);
+        assert_eq!(
+            samples_for_frames(30000, Rational::new(30000, 1001), 48_000),
+            48_048_000
+        );
+    }
+}

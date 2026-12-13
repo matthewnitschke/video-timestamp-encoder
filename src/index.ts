@@ -3,6 +3,7 @@ import { Hono } from 'hono'
 import path from 'node:path';
 import { convertToMp4 } from './convert.ts';
 import { readFile, readdir } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { streamSSE } from 'hono/streaming';
 import { burnOverlayRust, hasBurnedOverlay } from './burn-overlay.ts';
 import { ProcessQueue } from './process-queue.ts';
@@ -13,7 +14,23 @@ import { Logger } from 'tslog';
 
 const log = new Logger({ name: 'server' });
 
-const BUILD_COMMIT = process.env.BUILD_COMMIT ?? 'unknown'
+type BuildInfo = { commit?: string; date?: string }
+
+/** Provenance written by the Docker build; absent when running from source. */
+function readBuildInfo(): BuildInfo {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(new URL('../build-info.json', import.meta.url), 'utf8'),
+    ) as BuildInfo
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+const BUILD_INFO = readBuildInfo()
+const BUILD_COMMIT = process.env.BUILD_COMMIT ?? BUILD_INFO.commit ?? 'unknown'
+const BUILD_DATE = process.env.BUILD_DATE ?? BUILD_INFO.date ?? 'unknown'
 
 const DIR = process.env.MEDIA_DIR
 if (!DIR) throw Error('Missing MEDIA_DIR env var')
@@ -130,6 +147,7 @@ function buildStatus() {
 
   return {
     buildCommit: BUILD_COMMIT,
+    buildDate: BUILD_DATE,
     queueSize: processQueue.size,
     processingItem: processQueue.processing,
     currentItem: currentItem ? path.basename(currentItem) : undefined,
@@ -151,6 +169,7 @@ serve({
   log.info('server started', {
     url: `http://localhost:${info.port}`,
     buildCommit: BUILD_COMMIT,
+    buildDate: BUILD_DATE,
     mediaDir: DIR,
   })
 })

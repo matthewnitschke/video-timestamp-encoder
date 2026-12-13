@@ -24,6 +24,7 @@ pub enum Range {
     /// Studio/MPEG range, white is 235 and black is 16.
     Tv,
     /// Full/JPEG range, white is 255 and black is 0.
+    #[allow(dead_code)] // The pipeline normalizes every clip to TV range.
     Pc,
 }
 

@@ -27,6 +27,9 @@ lerna-debug.log*
 # misc
 .DS_Store
 
+# written into the Docker image at build time
+build-info.json
+
 
 testdata
 testdata-originals

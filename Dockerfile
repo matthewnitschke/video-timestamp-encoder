@@ -66,7 +66,13 @@ ENV PORT=3000
 # Mount the folder you want to list here: -v /path/to/videos:/media
 ENV MEDIA_DIR=/media
 ARG BUILD_COMMIT=unknown
+ARG BUILD_DATE=
 ENV BUILD_COMMIT=$BUILD_COMMIT
+# Record provenance for the status page. start-docker.sh passes both, so the
+# timestamp layer is rebuilt on every image build; a bare `docker build` still
+# records the time this layer was last built.
+RUN BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" \
+  && printf '{"commit":"%s","date":"%s"}\n' "$BUILD_COMMIT" "$BUILD_DATE" > /app/build-info.json
 
 RUN mkdir -p /media && chown node:node /media
 

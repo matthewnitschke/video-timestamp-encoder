@@ -23,7 +23,19 @@ set the initial defaults:
 | `OVERLAY_PRESET` | `superfast` | x264 preset; default `veryfast` |
 | `OVERLAY_CRF` | `20` | x264 quality; default `18` |
 | `OVERLAY_BPP` | `0.22` | bitrate estimate for hardware encoders |
+| `OVERLAY_WIDTH` | `1280` | output canvas width; default `1920` |
+| `OVERLAY_HEIGHT` | `720` | output canvas height; default `1080` |
+| `OVERLAY_FPS` | `60` | output frame rate; default `30000/1001` |
+| `OVERLAY_AUDIO_RATE` | `44100` | AAC stereo sample rate; default `48000` |
 | `PARALLEL_JOBS` | `2` | concurrent conversion/overlay jobs; default `1` |
+
+While it burns the date, the overlay normalizes every clip to one canvas
+(`1920x1080` by default), one frame rate, and one audio format. Portrait clips
+are pillarboxed with black bars. That makes each year's clips identical, so
+`video-concat` can join them by stream copy instead of re-encoding the whole
+year. Missing audio is filled with silence so every clip has the same streams.
+Concatenation writes a single `<year>.mp4` per year, with a chapter marker at
+the start of each clip.
 
 For a CPU-only server, start with:
 
@@ -38,9 +50,18 @@ environment variables into the container.
 
 Overlay settings can also be changed at runtime from the status page, or with
 `POST /settings` (JSON body with any of `encoder`, `preset`, `crf`, `bpp`,
-`parallelJobs`). Changes apply to future jobs; jobs
-already running keep their current settings. Increasing `parallelJobs` scales
-the worker pool up immediately.
+`width`, `height`, `fps`, `audioRate`, `parallelJobs`). Changes apply to future
+jobs; jobs already running keep their current settings. Increasing
+`parallelJobs` scales the worker pool up immediately.
+
+## Build provenance
+
+The status page shows the git commit and the time the Docker image was built.
+`start-docker.sh` passes `BUILD_COMMIT` (`git rev-parse --short HEAD`) and
+`BUILD_DATE` (current UTC time) as build args, so those layers are rebuilt on
+every run. A bare `docker build` still records the commit default (`unknown`)
+and the time of that build. Running from source without a Docker build shows
+`unknown`.
 
 ## Stopping work
 

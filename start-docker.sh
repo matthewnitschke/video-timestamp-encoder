@@ -1,7 +1,11 @@
 #!/bin/bash
 
 mkdir -p testdata
-docker build -q -t home-videos-server:dev .
+BUILD_COMMIT="${BUILD_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
+docker build -q \
+	--build-arg "BUILD_COMMIT=$BUILD_COMMIT" \
+	--build-arg "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+	-t home-videos-server:dev .
 
 ENTRY=src/index.tsx
 [[ -f "$ENTRY" ]] || ENTRY=src/index.ts
@@ -15,6 +19,10 @@ docker run --rm -it --init \
 	-e OVERLAY_PRESET \
 	-e OVERLAY_CRF \
 	-e OVERLAY_BPP \
+	-e OVERLAY_WIDTH \
+	-e OVERLAY_HEIGHT \
+	-e OVERLAY_FPS \
+	-e OVERLAY_AUDIO_RATE \
 	-e PARALLEL_JOBS \
 	-v "$PWD/src:/app/src" \
 	-v "$PWD/testdata:/media" \

@@ -17,6 +17,7 @@
 </head>
 <body>
   <h1>Video queue</h1>
+  <p id="build-info" class="muted"></p>
   <pre id="status">Connecting…</pre>
   <button id="process">Process</button>
   <button id="stop" disabled>Stop</button>
@@ -64,6 +65,22 @@
         <input id="setting-bpp" name="bpp" type="text" placeholder="0.20">
         <small>Bits-per-pixel used to estimate bitrate for hardware encoders. Higher values usually improve quality but create larger files; lower values reduce size/bitrate at the risk of visible artifacts.</small>
       </label>
+      <label>Canvas width
+        <input id="setting-width" name="width" type="text" placeholder="1920">
+        <small>Width every overlaid clip is fitted into. Portrait clips get black side bars; nothing is cropped.</small>
+      </label>
+      <label>Canvas height
+        <input id="setting-height" name="height" type="text" placeholder="1080">
+        <small>Height every overlaid clip is fitted into. Keep both dimensions even for yuv420p output.</small>
+      </label>
+      <label>Frame rate
+        <input id="setting-fps" name="fps" type="text" placeholder="30000/1001">
+        <small>Output frame rate, e.g. <code>30</code>, <code>29.97</code> or <code>30000/1001</code>. Faster clips drop frames and slower clips duplicate frames so every file matches.</small>
+      </label>
+      <label>Audio sample rate
+        <input id="setting-audioRate" name="audioRate" type="text" placeholder="48000">
+        <small>AAC stereo sample rate. Missing audio is filled with silence so every clip has the same streams and years concatenate by stream copy.</small>
+      </label>
       <div class="row">
         <button type="submit">Save overlay settings</button>
         <span id="settings-status" class="muted"></span>
@@ -73,6 +90,7 @@
 
   <script>
     const status = document.getElementById('status')
+    const buildInfo = document.getElementById('build-info')
     const processButton = document.getElementById('process')
     const stopButton = document.getElementById('stop')
     const concatenateButton = document.getElementById('concatenate')
@@ -83,7 +101,7 @@
     let stopPending = false
     let settingsDirty = false
 
-    const settingFields = ['parallelJobs', 'encoder', 'preset', 'crf', 'bpp']
+    const settingFields = ['parallelJobs', 'encoder', 'preset', 'crf', 'bpp', 'width', 'height', 'fps', 'audioRate']
 
     function setSettingsForm(settings) {
       for (const field of settingFields) {
@@ -116,7 +134,18 @@
         preset: document.getElementById('setting-preset').value,
         crf: document.getElementById('setting-crf').value,
         bpp: document.getElementById('setting-bpp').value,
+        width: document.getElementById('setting-width').value,
+        height: document.getElementById('setting-height').value,
+        fps: document.getElementById('setting-fps').value,
+        audioRate: document.getElementById('setting-audioRate').value,
       }
+    }
+
+    function formatBuildDate(value) {
+      if (!value || value === 'unknown') return 'unknown'
+      const date = new Date(value)
+      if (Number.isNaN(date.getTime())) return value
+      return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
     }
 
     for (const field of settingFields) {
@@ -152,6 +181,11 @@
       const item = update.currentItem ? ' — ' + update.currentItem : ''
       const concatenateRuntime = update.concatenationRuntime ? ' ' + update.concatenationRuntime : ''
       const concatenationYear = update.concatenationYear ? ' — ' + update.concatenationYear : ''
+
+      buildInfo.textContent =
+        'Build ' + (update.buildCommit ?? 'unknown') +
+        ' · Compiled ' + formatBuildDate(update.buildDate)
+      buildInfo.title = 'commit ' + (update.buildCommit ?? 'unknown') + ' at ' + (update.buildDate ?? 'unknown')
 
       status.textContent = [
         'Queue size: ' + update.queueSize,

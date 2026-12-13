@@ -40,6 +40,16 @@ ENCODING:
         --encoder-threads <N>   x264 encoder threads, 0 = let x264 decide
                                 [default: 0]
 
+NORMALIZING:
+        --width <PX>            Scale and letterbox into this canvas width
+        --height <PX>           Canvas height (default: from the source aspect,
+                                or the upright source size)
+    -r, --fps <RATE>            Re-time the output to this frame rate, e.g.
+                                30 or 30000/1001 [default: from the input]
+        --audio-rate <HZ>       Re-encode audio as AAC stereo at this rate and
+                                fill missing audio with silence
+                                [default: copy the input audio streams]
+
 OUTPUT:
     -o, --output <PATH>         Destination path (same as the OUTPUT argument)
         --in-place              Replace the input file atomically
@@ -85,6 +95,10 @@ pub struct Options {
     pub bpp: f64,
     pub threads: usize,
     pub encoder_threads: usize,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<(u32, u32)>,
+    pub audio_rate: Option<u32>,
     pub overwrite: bool,
     pub in_place: bool,
     pub copy_metadata: bool,
@@ -116,6 +130,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
     let mut bpp = 0.20;
     let mut threads = 0usize;
     let mut encoder_threads = 0usize;
+    let mut width = None;
+    let mut height = None;
+    let mut fps = None;
+    let mut audio_rate = None;
     let mut overwrite = false;
     let mut in_place = false;
     let mut copy_metadata = true;
@@ -180,6 +198,23 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
                 encoder_threads = take_value("--encoder-threads", inline)?
                     .parse()
                     .map_err(|_| "--encoder-threads: expected a number".to_string())?
+            }
+            "--width" => width = Some(parse_dimension("--width", take_value("--width", inline)?)?),
+            "--height" => {
+                height = Some(parse_dimension(
+                    "--height",
+                    take_value("--height", inline)?,
+                )?)
+            }
+            "-r" | "--fps" => fps = Some(parse_fps(&take_value("--fps", inline)?)?),
+            "--audio-rate" => {
+                let rate: u32 = take_value("--audio-rate", inline)?
+                    .parse()
+                    .map_err(|_| "--audio-rate: expected a number".to_string())?;
+                if !(8_000..=192_000).contains(&rate) {
+                    return Err("--audio-rate must be between 8000 and 192000".into());
+                }
+                audio_rate = Some(rate);
             }
             "-y" | "--overwrite" => overwrite = true,
             "--in-place" => in_place = true,
@@ -254,6 +289,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
         bpp,
         threads,
         encoder_threads,
+        width,
+        height,
+        fps,
+        audio_rate,
         overwrite,
         in_place,
         copy_metadata,
@@ -279,6 +318,71 @@ fn parse_f64(name: &str, value: String) -> Result<f64, String> {
     value
         .parse::<f64>()
         .map_err(|_| format!("{name}: invalid number {value:?}"))
+}
+
+fn parse_dimension(name: &str, value: String) -> Result<u32, String> {
+    let number: u32 = value
+        .parse()
+        .map_err(|_| format!("{name}: invalid number {value:?}"))?;
+    if number < 2 || number % 2 != 0 {
+        return Err(format!("{name}: must be even and at least 2"));
+    }
+    Ok(number)
+}
+
+/// Parse `30`, `29.97` or `30000/1001` into an exact rational frame rate.
+fn parse_fps(value: &str) -> Result<(u32, u32), String> {
+    let value = value.trim();
+    let (numerator, denominator) = match value.split_once('/') {
+        Some((n, d)) => {
+            let n: u64 = n
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid fps {value:?}"))?;
+            let d: u64 = d
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid fps {value:?}"))?;
+            (n, d)
+        }
+        None => {
+            let rate: f64 = value
+                .parse()
+                .map_err(|_| format!("invalid fps {value:?}"))?;
+            if !rate.is_finite() || rate <= 0.0 {
+                return Err(format!("invalid fps {value:?}"));
+            }
+            // Keep common rates exact, approximate everything else to 1/1000.
+            let common = [
+                (23.976, 24000, 1001),
+                (29.97, 30000, 1001),
+                (59.94, 60000, 1001),
+            ];
+            if let Some((_, n, d)) = common
+                .iter()
+                .find(|(approx, _, _)| (*approx - rate).abs() < 0.001)
+            {
+                (*n, *d)
+            } else {
+                ((rate * 1000.0).round() as u64, 1000)
+            }
+        }
+    };
+    if numerator == 0
+        || denominator == 0
+        || numerator > u32::MAX as u64
+        || denominator > u32::MAX as u64
+    {
+        return Err(format!("invalid fps {value:?}"));
+    }
+    let gcd = |mut a: u64, mut b: u64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let divisor = gcd(numerator, denominator);
+    Ok(((numerator / divisor) as u32, (denominator / divisor) as u32))
 }
 
 /// Parse `12M`, `8000k`, `1.5m` or a plain bit count.
@@ -345,13 +449,33 @@ mod tests {
 
     #[test]
     fn parses_thread_counts() {
-        let options = options(&[
-            "app",
-            "--threads=4",
-            "--encoder-threads=8",
-            "in.mp4",
-        ]);
+        let options = options(&["app", "--threads=4", "--encoder-threads=8", "in.mp4"]);
         assert_eq!(options.threads, 4);
         assert_eq!(options.encoder_threads, 8);
+    }
+
+    #[test]
+    fn parses_normalization_options() {
+        let options = options(&[
+            "app",
+            "--width=1920",
+            "--height",
+            "1080",
+            "--fps",
+            "29.97",
+            "--audio-rate=48000",
+            "in.mp4",
+        ]);
+        assert_eq!(options.width, Some(1920));
+        assert_eq!(options.height, Some(1080));
+        assert_eq!(options.fps, Some((30000, 1001)));
+        assert_eq!(options.audio_rate, Some(48_000));
+    }
+
+    #[test]
+    fn rejects_odd_canvas_and_bad_audio_rate() {
+        let parse_error = |args: &[&str]| parse(args.iter().map(|s| s.to_string())).err();
+        assert!(parse_error(&["app", "--width", "1919", "in.mp4"]).is_some());
+        assert!(parse_error(&["app", "--audio-rate", "100", "in.mp4"]).is_some());
     }
 }

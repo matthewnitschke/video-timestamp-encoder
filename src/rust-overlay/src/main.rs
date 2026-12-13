@@ -107,6 +107,9 @@ fn report_benchmark(report: &transcode::Report) {
         report.font_size
     );
     println!("  encoder    : {}", report.encoder);
+    if let Some(rate) = report.audio_rate {
+        println!("  audio      : AAC {} Hz stereo", rate);
+    }
     if report.rotation != rotate::Rotation::None {
         println!("  autorotate : {:?}", report.rotation);
     }

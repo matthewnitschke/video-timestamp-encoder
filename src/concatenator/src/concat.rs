@@ -21,7 +21,7 @@ use ffmpeg::{
 use crate::canvas::{self, Rect, Size};
 use crate::chapters::{self, DayChapter};
 use crate::cli::{EncoderChoice, Options};
-use crate::paths::{temp_output, TempPath};
+use crate::paths::{header_options, set_metadata, temp_output, TempPath};
 use crate::probe::{ColorInfo, InputInfo, VideoInfo};
 use crate::report::Report;
 use crate::rotate::Rotation;
@@ -262,7 +262,9 @@ fn build_output(
         .max(1);
 
     chapters::write_chapters(&mut octx, chapters)?;
-    octx.write_header().context("writing output header")?;
+    set_metadata(&mut octx, &opts.metadata);
+    octx.write_header_with(header_options(&opts.output, &opts.metadata))
+        .context("writing output header")?;
 
     let mut canvas_frame = frame::Video::new(Pixel::YUV420P, canvas.width, canvas.height);
     clear_canvas(&mut canvas_frame, output_color)?;

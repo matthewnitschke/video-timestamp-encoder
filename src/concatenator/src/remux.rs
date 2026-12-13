@@ -15,7 +15,7 @@ use ffmpeg::{codec, format, media, Dictionary};
 
 use crate::chapters::{self, DayChapter};
 use crate::cli::Options;
-use crate::paths::{temp_concat_list, temp_output, TempPath};
+use crate::paths::{header_options, set_metadata, temp_concat_list, temp_output, TempPath};
 use crate::probe::InputInfo;
 use crate::report::Report;
 
@@ -125,7 +125,9 @@ pub fn run(infos: &[InputInfo], opts: &Options, chapters: &[DayChapter]) -> Resu
         }
 
         chapters::write_chapters(&mut octx, chapters)?;
-        octx.write_header().context("writing output header")?;
+        set_metadata(&mut octx, &opts.metadata);
+        octx.write_header_with(header_options(&opts.output, &opts.metadata))
+            .context("writing output header")?;
 
         let mut last_dts = vec![None; ictx.streams().count()];
         let mut packets = 0u64;
