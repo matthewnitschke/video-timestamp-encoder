@@ -15,8 +15,8 @@ use ffmpeg::codec::context::Context as CodecContext;
 use ffmpeg::format::{Pixel, Sample};
 use ffmpeg::software::{resampling, scaling};
 use ffmpeg::{
-    codec, color, encoder, ffi, format, frame, media, picture, ChannelLayout, Dictionary, Packet,
-    Rational,
+    codec, color, encoder, ffi, filter, format, frame, media, picture, ChannelLayout, Dictionary,
+    Packet, Rational,
 };
 
 use crate::cli::{Color, EncoderChoice, Options};
@@ -92,25 +92,23 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
     let canvas = resolve_canvas(display.0, display.1, opts.width, opts.height)?;
     let rect = fit(display.0 as f64 / display.1.max(1) as f64, canvas);
 
-    // Every output is limited-range yuv420p so the whole library shares one
-    // pixel format, which `video-concat` needs for its stream-copy fast path.
-    // Full-range sources are mapped onto limited range by the scaler; the
-    // colour space stays the source's so HDR clips keep their tags.
+    // Every output is limited-range 8-bit yuv420p BT.709 so the whole library
+    // shares one pixel format, which `video-concat` needs for its stream-copy
+    // fast path. SDR sources only need the scaler's matrix/range conversion;
+    // HDR sources (HLG/PQ, BT.2020) are tone-mapped and gamut-converted per
+    // frame below so the 8-bit H.264 plays back correctly on SDR players.
     let source_color = ColorInfo {
         space: decoder.color_space(),
         range: decoder.color_range(),
         primaries: decoder.color_primaries(),
         transfer: decoder.color_transfer_characteristic(),
     };
-    let output_color = with_fallback(
-        ColorInfo {
-            space: source_color.space,
-            range: color::Range::MPEG,
-            ..source_color
-        },
-        canvas.width,
-        canvas.height,
-    );
+    let output_color = ColorInfo {
+        space: color::Space::BT709,
+        range: color::Range::MPEG,
+        primaries: color::Primaries::BT709,
+        transfer: color::TransferCharacteristic::BT709,
+    };
     let range = Range::Tv;
 
     // --------------------------------------------------------------- encoder
@@ -259,6 +257,8 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
         format_key: None,
         fit_scaler: None,
         fit_key: None,
+        tone_mapper: ToneMapper::default(),
+        hdr_frame: frame::Video::empty(),
         converted: frame::Video::empty(),
         scaled: frame::Video::empty(),
         canvas: canvas_frame,
@@ -685,6 +685,326 @@ fn range_flag(range: color::Range) -> i32 {
     i32::from(range == color::Range::JPEG)
 }
 
+/// True when an SDR BT.709 player would misinterpret the source, so the frame
+/// needs a transfer/primaries conversion (HLG/PQ or a wide-gamut BT.2020
+/// source) instead of just the scaler's YUV matrix conversion.
+fn needs_color_convert(color: ColorInfo) -> bool {
+    matches!(
+        color.transfer,
+        color::TransferCharacteristic::SMPTE2084
+            | color::TransferCharacteristic::ARIB_STD_B67
+            | color::TransferCharacteristic::SMPTE428
+    ) || color.primaries == color::Primaries::BT2020
+}
+
+/// Key that determines when the tone-mapping scalers and lookup tables must be
+/// rebuilt: the source pixel format/geometry and its colour description.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ColorKey {
+    format: Pixel,
+    width: u32,
+    height: u32,
+    space: color::Space,
+    range: color::Range,
+    primaries: color::Primaries,
+    transfer: color::TransferCharacteristic,
+}
+
+/// SDR white in the HLG/PQ luminance domain. BT.2408 puts diffuse/graphics
+/// white at ~203 cd/m²; mapping that to SDR white keeps mid-tones at the
+/// brightness viewers expect while the shoulder rolls highlights off.
+const TONE_REFERENCE_WHITE: f32 = 203.0;
+/// Head-room kept below SDR white so bright detail rolls off instead of
+/// clipping hard to 255.
+const TONE_HEADROOM: f32 = 0.9;
+const TONE_HLG_PEAK: f32 = 1000.0;
+const TONE_PQ_PEAK: f32 = 1000.0;
+const DECODE_LUT_SIZE: usize = 65536;
+const OETF_LUT_SIZE: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferKind {
+    /// Hybrid Log-Gamma: a scene-linear signal plus the BT.2100 OOTF.
+    Hlg,
+    /// Perceptual Quantizer: signal carries absolute luminance directly.
+    Pq,
+    /// Already SDR; only gamut conversion is needed.
+    Sdr,
+}
+
+/// Converts HDR (HLG/PQ, BT.2020) frames into limited-range BT.709 SDR.
+///
+/// `swscale` can only convert the YUV matrix and range, not the transfer
+/// function or primaries, and libavfilter's `colorspace` filter does not
+/// understand HLG/PQ. So the transfer/gamut work happens here:
+///
+/// 1. `swscale` maps the source YUV into full-range 16-bit RGB, giving the
+///    encoded R'G'B' signal.
+/// 2. The signal is linearised (HLG inverse OETF / PQ EOTF), tone-mapped by
+///    luminance into SDR, gamut-mapped from BT.2020 to BT.709 and re-encoded
+///    with the BT.709 OETF.
+/// 3. `swscale` converts the encoded RGB back to limited-range yuv420p.
+///
+/// Without this an 8-bit H.264 stream that still carries HLG/BT.2020 tags is
+/// decoded as SDR by most players, so portrait phone clips look washed out
+/// with shifted hues.
+struct ToneMapper {
+    key: Option<ColorKey>,
+    to_rgb: Option<filter::Graph>,
+    to_yuv: Option<filter::Graph>,
+    rgb: frame::Video,
+    decode: Vec<f32>,
+    ootf: Vec<f32>,
+    oetf: Vec<u16>,
+    kind: TransferKind,
+    gamut: bool,
+}
+
+impl Default for ToneMapper {
+    fn default() -> Self {
+        ToneMapper {
+            key: None,
+            to_rgb: None,
+            to_yuv: None,
+            rgb: frame::Video::empty(),
+            decode: Vec::new(),
+            ootf: Vec::new(),
+            oetf: Vec::new(),
+            kind: TransferKind::Sdr,
+            gamut: false,
+        }
+    }
+}
+
+impl ToneMapper {
+    fn convert(
+        &mut self,
+        input: &mut frame::Video,
+        output: &mut frame::Video,
+        color: ColorInfo,
+    ) -> Result<()> {
+        let key = ColorKey {
+            format: input.format(),
+            width: input.width(),
+            height: input.height(),
+            space: color.space,
+            range: color.range,
+            primaries: color.primaries,
+            transfer: color.transfer,
+        };
+        if self.key != Some(key) {
+            self.build(key, color)?;
+            self.key = Some(key);
+        }
+
+        let to_rgb = self.to_rgb.as_mut().expect("built above");
+        {
+            let mut context = to_rgb.get("in").expect("buffer source");
+            context
+                .source()
+                .add(&**input)
+                .context("feeding frame to RGB converter")?;
+        }
+        {
+            let mut context = to_rgb.get("out").expect("buffer sink");
+            context
+                .sink()
+                .frame(&mut self.rgb)
+                .context("reading frame from RGB converter")?;
+        }
+
+        self.transform();
+
+        let to_yuv = self.to_yuv.as_mut().expect("built above");
+        {
+            let mut context = to_yuv.get("in").expect("buffer source");
+            context
+                .source()
+                .add(&self.rgb)
+                .context("feeding tone-mapped RGB to converter")?;
+        }
+        {
+            let mut context = to_yuv.get("out").expect("buffer sink");
+            context
+                .sink()
+                .frame(output)
+                .context("reading tone-mapped frame")?;
+        }
+
+        // Pin the tags: rotation and the fit scaler must treat this frame as
+        // BT.709, not inherit the original HLG/BT.2020 description.
+        set_frame_color(
+            output,
+            ColorInfo {
+                space: color::Space::BT709,
+                range: color::Range::MPEG,
+                primaries: color::Primaries::BT709,
+                transfer: color::TransferCharacteristic::BT709,
+            },
+        );
+        Ok(())
+    }
+
+    fn build(&mut self, key: ColorKey, color: ColorInfo) -> Result<()> {
+        self.to_rgb = Some(build_to_rgb_graph(key, color)?);
+        self.to_yuv = Some(build_to_yuv_graph(key)?);
+
+        self.kind = match color.transfer {
+            color::TransferCharacteristic::ARIB_STD_B67 => TransferKind::Hlg,
+            color::TransferCharacteristic::SMPTE2084 => TransferKind::Pq,
+            _ => TransferKind::Sdr,
+        };
+        self.gamut = color.primaries == color::Primaries::BT2020;
+
+        // Encoded 16-bit value -> linear light.
+        self.decode.resize(DECODE_LUT_SIZE, 0.0);
+        for (i, value) in self.decode.iter_mut().enumerate() {
+            let e = i as f64 / (DECODE_LUT_SIZE as f64 - 1.0);
+            *value = match self.kind {
+                TransferKind::Hlg => hlg_inverse(e) as f32,
+                TransferKind::Pq => (pq_inverse(e) / 10_000.0) as f32,
+                TransferKind::Sdr => bt709_inverse(e) as f32,
+            };
+        }
+
+        // Linear luminance -> absolute luminance in cd/m² (the OOTF for HLG).
+        self.ootf.resize(OETF_LUT_SIZE + 1, 0.0);
+        for (i, value) in self.ootf.iter_mut().enumerate() {
+            let ys = i as f64 / OETF_LUT_SIZE as f64;
+            *value = match self.kind {
+                TransferKind::Hlg => (TONE_HLG_PEAK as f64 * ys.powf(1.2)) as f32,
+                TransferKind::Pq => (10_000.0 * ys) as f32,
+                TransferKind::Sdr => ys as f32,
+            };
+        }
+
+        // Linear light -> BT.709 encoded, as 16-bit full-range RGB.
+        self.oetf.resize(OETF_LUT_SIZE + 1, 0);
+        for (i, value) in self.oetf.iter_mut().enumerate() {
+            let linear = i as f64 / OETF_LUT_SIZE as f64;
+            *value = (bt709_oetf(linear) * 65535.0 + 0.5) as u16;
+        }
+
+        // Size may have changed, so let `run` allocate a fresh RGB frame.
+        self.rgb = frame::Video::empty();
+        Ok(())
+    }
+
+    fn transform(&mut self) {
+        let width = self.rgb.width() as usize;
+        let height = self.rgb.height() as usize;
+        let row = self.rgb.stride(0) / 2; // u16 per row
+        let decode = &self.decode;
+        let ootf = &self.ootf;
+        let oetf = &self.oetf;
+        let kind = self.kind;
+        let gamut = self.gamut;
+        let peak = self.peak;
+
+        let data = self.rgb.data_mut(0);
+        let base = data.as_mut_ptr() as *mut u16;
+        for y in 0..height {
+            // SAFETY: `base` points at the writable RGB48 plane, whose stride
+            // and height were read from the same frame.
+            let line = unsafe { std::slice::from_raw_parts_mut(base.add(y * row), width * 3) };
+            for px in line.chunks_exact_mut(3) {
+                let (mut r, mut g, mut b) = (
+                    decode[px[0] as usize],
+                    decode[px[1] as usize],
+                    decode[px[2] as usize],
+                );
+
+                if kind != TransferKind::Sdr {
+                    let ys = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+                    if ys > 1e-6 {
+                        let idx = ((ys * OETF_LUT_SIZE as f32) as usize).min(OETF_LUT_SIZE);
+                        let x = ootf[idx] / TONE_REFERENCE_WHITE;
+                        let target = if x <= 1.0 {
+                            TONE_HEADROOM * x
+                        } else {
+                            let span = (peak / TONE_REFERENCE_WHITE - 1.0).max(1e-6);
+                            let u = ((x - 1.0) / span).clamp(0.0, 1.0);
+                            TONE_HEADROOM + (1.0 - TONE_HEADROOM) * (u * u * (3.0 - 2.0 * u))
+                        };
+                        // Scaling scene-linear RGB by target/ys applies both the
+                        // OOTF gain and the tone-map compression in one step.
+                        let scale = target / ys;
+                        r *= scale;
+                        g *= scale;
+                        b *= scale;
+                    } else {
+                        r = 0.0;
+                        g = 0.0;
+                        b = 0.0;
+                    }
+                }
+
+                if gamut {
+                    let (nr, ng, nb) = bt2020_to_bt709(r, g, b);
+                    r = nr;
+                    g = ng;
+                    b = nb;
+                }
+
+                px[0] = oetf[(r.clamp(0.0, 1.0) * OETF_LUT_SIZE as f32) as usize];
+                px[1] = oetf[(g.clamp(0.0, 1.0) * OETF_LUT_SIZE as f32) as usize];
+                px[2] = oetf[(b.clamp(0.0, 1.0) * OETF_LUT_SIZE as f32) as usize];
+            }
+        }
+    }
+}
+
+fn hlg_inverse(e: f64) -> f64 {
+    const A: f64 = 0.17883277;
+    const B: f64 = 1.0 - 4.0 * A;
+    let c = 0.5 - A * (4.0 * A).ln();
+    if e <= 0.5 {
+        e * e / 3.0
+    } else {
+        (((e - c) / A).exp() + B) / 12.0
+    }
+}
+
+/// PQ EOTF: encoded signal -> absolute luminance in cd/m².
+fn pq_inverse(e: f64) -> f64 {
+    const M1: f64 = 0.1593017578125;
+    const M2: f64 = 78.84375;
+    const C1: f64 = 0.8359375;
+    const C2: f64 = 18.8515625;
+    const C3: f64 = 18.6875;
+    let p = e.powf(1.0 / M2);
+    let numerator = (p - C1).max(0.0);
+    let denominator = C2 - C3 * p;
+    if denominator <= 1e-9 {
+        return 10_000.0;
+    }
+    10_000.0 * (numerator / denominator).powf(1.0 / M1)
+}
+
+fn bt709_inverse(e: f64) -> f64 {
+    if e < 4.5 * 0.018 {
+        e / 4.5
+    } else {
+        ((e + 0.099) / 1.099).powf(1.0 / 0.45)
+    }
+}
+
+fn bt709_oetf(linear: f64) -> f64 {
+    if linear < 0.018 {
+        4.5 * linear
+    } else {
+        1.099 * linear.powf(0.45) - 0.099
+    }
+}
+
+fn bt2020_to_bt709(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    (
+        1.6605 * r - 0.5876 * g - 0.0728 * b,
+        -0.1246 * r + 1.1329 * g - 0.0083 * b,
+        -0.0182 * r - 0.1006 * g + 1.1187 * b,
+    )
+}
+
 // ---------------------------------------------------------------------- state
 
 struct CopyStream {
@@ -699,6 +1019,8 @@ struct EncodeState {
     format_key: Option<(Pixel, u32, u32)>,
     fit_scaler: Option<scaling::Context>,
     fit_key: Option<(Pixel, u32, u32)>,
+    tone_mapper: ToneMapper,
+    hdr_frame: frame::Video,
     converted: frame::Video,
     scaled: frame::Video,
     canvas: frame::Video,
@@ -832,6 +1154,23 @@ fn render_frame(
     state: &mut EncodeState,
     timings: &mut Timings,
 ) -> Result<()> {
+    // Phone clips are frequently HDR (HLG/PQ, BT.2020). Re-encoding them as
+    // 8-bit yuv420p while keeping the HDR tags makes SDR players render them
+    // washed out with shifted hues. Tone-map them into BT.709 first; the
+    // scalers below then only have to resize.
+    let decoded_color = source_color(decoded, state.source_color, decoded.width(), decoded.height());
+    let convert_color = needs_color_convert(decoded_color);
+    if convert_color {
+        state
+            .tone_mapper
+            .convert(decoded, &mut state.hdr_frame, decoded_color)?;
+    }
+    let decoded: &mut frame::Video = if convert_color {
+        &mut state.hdr_frame
+    } else {
+        decoded
+    };
+
     // Normalize to 8-bit 4:2:0, keeping the source colour tags so the scaler
     // can convert to the project's limited-range output below.
     let source_format = decoded.format();
@@ -893,7 +1232,16 @@ fn render_frame(
             scaling::Flags::LANCZOS | scaling::Flags::ACCURATE_RND,
         )
         .context("creating scaler")?;
-        let work_color = source_color(work, state.source_color, work.width(), work.height());
+        let work_color = source_color(
+            work,
+            if convert_color {
+                state.output_color
+            } else {
+                state.source_color
+            },
+            work.width(),
+            work.height(),
+        );
         configure_scaler(&mut scaler, work_color, state.output_color)?;
         state.fit_scaler = Some(scaler);
         state.fit_key = fit_key;

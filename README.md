@@ -13,25 +13,16 @@ open http://localhost:3000
 
 ## Tuning CPU-only servers
 
-The overlay re-encodes video with `libx264`, so on a machine without a GPU the
-preset and thread counts are the main speed levers. These environment variables
-set the initial defaults:
+The overlay re-encodes every video, so `PARALLEL_JOBS` is the main speed lever.
+It sets how many conversion/overlay jobs run at once (default `1`):
 
 | Variable | Example | Meaning |
 | --- | --- | --- |
-| `OVERLAY_ENCODER` | `nvenc` | ffmpeg encoder name; default `auto` (`libx264`) |
-| `OVERLAY_PRESET` | `superfast` | x264 preset; default `veryfast` |
-| `OVERLAY_CRF` | `20` | x264 quality; default `18` |
-| `OVERLAY_BPP` | `0.22` | bitrate estimate for hardware encoders |
-| `OVERLAY_WIDTH` | `1280` | output canvas width; default `1920` |
-| `OVERLAY_HEIGHT` | `720` | output canvas height; default `1080` |
-| `OVERLAY_FPS` | `60` | output frame rate; default `30000/1001` |
-| `OVERLAY_AUDIO_RATE` | `44100` | AAC stereo sample rate; default `48000` |
 | `PARALLEL_JOBS` | `2` | concurrent conversion/overlay jobs; default `1` |
 
-While it burns the date, the overlay normalizes every clip to one canvas
-(`1920x1080` by default), one frame rate, and one audio format. Portrait clips
-are pillarboxed with black bars. That makes each year's clips identical, so
+While it burns the date, the overlay always normalizes every clip to
+`1920x1080`, `30000/1001` fps, and AAC stereo 48 kHz. Portrait clips are
+pillarboxed with black bars. That makes each year's clips identical, so
 `video-concat` can join them by stream copy instead of re-encoding the whole
 year. Missing audio is filled with silence so every clip has the same streams.
 Concatenation writes a single `<year>.mp4` per year, with a chapter marker at
@@ -40,19 +31,17 @@ the start of each clip.
 For a CPU-only server, start with:
 
 ```sh
-OVERLAY_PRESET=superfast OVERLAY_CRF=20 \
 PARALLEL_JOBS=2 pnpm start
 ```
 
-Keep `PARALLEL_JOBS` reasonable for the server's core count, and watch RAM:
-4K encodes can use over 1 GiB each. `start-docker.sh` forwards all of these
-environment variables into the container.
+Keep it reasonable for the server's core count, and watch RAM: 4K encodes can
+use over 1 GiB each. `start-docker.sh` forwards `PARALLEL_JOBS` into the
+container.
 
-Overlay settings can also be changed at runtime from the status page, or with
-`POST /settings` (JSON body with any of `encoder`, `preset`, `crf`, `bpp`,
-`width`, `height`, `fps`, `audioRate`, `parallelJobs`). Changes apply to future
-jobs; jobs already running keep their current settings. Increasing
-`parallelJobs` scales the worker pool up immediately.
+`PARALLEL_JOBS` can also be changed at runtime from the status page, or with
+`POST /settings` (JSON body `{"parallelJobs": 2}`). Changes apply to future
+jobs; jobs already running keep their current settings. Increasing it scales
+the worker pool up immediately.
 
 ## Build provenance
 
