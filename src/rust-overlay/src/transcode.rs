@@ -685,6 +685,90 @@ fn range_flag(range: color::Range) -> i32 {
     i32::from(range == color::Range::JPEG)
 }
 
+fn scale_matrix_name(space: color::Space) -> &'static str {
+    match space {
+        color::Space::BT2020NCL | color::Space::BT2020CL => "bt2020",
+        color::Space::BT709 => "bt709",
+        color::Space::FCC => "fcc",
+        color::Space::SMPTE240M => "smpte240m",
+        color::Space::BT470BG | color::Space::SMPTE170M => "bt601",
+        _ => "bt709",
+    }
+}
+
+fn scale_range_name(range: color::Range) -> &'static str {
+    match range {
+        color::Range::JPEG => "pc",
+        _ => "tv",
+    }
+}
+
+fn build_to_rgb_graph(key: ColorKey, color: ColorInfo) -> Result<filter::Graph> {
+    let pix_fmt = key
+        .format
+        .descriptor()
+        .map(|d| d.name())
+        .ok_or_else(|| anyhow!("source pixel format has no descriptor"))?;
+    let source_args = format!(
+        "video_size={}x{}:pix_fmt={pix_fmt}:time_base=1/1:pixel_aspect=1/1",
+        key.width, key.height
+    );
+    let scale_args = format!(
+        "in_range={}:in_color_matrix={}:out_range=pc:flags=bicubic+accurate_rnd",
+        scale_range_name(color.range),
+        scale_matrix_name(color.space)
+    );
+
+    let mut graph = filter::Graph::new();
+    let buffer = filter::find("buffer").ok_or_else(|| anyhow!("missing buffer filter"))?;
+    let scale = filter::find("scale").ok_or_else(|| anyhow!("missing scale filter"))?;
+    let format_filter = filter::find("format").ok_or_else(|| anyhow!("missing format filter"))?;
+    let buffersink =
+        filter::find("buffersink").ok_or_else(|| anyhow!("missing buffersink filter"))?;
+
+    let mut source = graph.add(&buffer, "in", &source_args)?;
+    let mut scale_ctx = graph.add(&scale, "scale", &scale_args)?;
+    let mut fmt = graph.add(&format_filter, "fmt", "pix_fmts=rgb48le")?;
+    let mut sink = graph.add(&buffersink, "out", "")?;
+    source.link(0, &mut scale_ctx, 0);
+    scale_ctx.link(0, &mut fmt, 0);
+    fmt.link(0, &mut sink, 0);
+    graph
+        .validate()
+        .context("validating RGB tone-map graph")?;
+    Ok(graph)
+}
+
+fn build_to_yuv_graph(key: ColorKey) -> Result<filter::Graph> {
+    let source_args = format!(
+        "video_size={}x{}:pix_fmt=rgb48le:time_base=1/1:pixel_aspect=1/1",
+        key.width, key.height
+    );
+    // The RGB values are already encoded as BT.709 (we do the OETF ourselves).
+    // Convert full-range RGB to limited-range BT.709 yuv420p without changing
+    // the transfer function.
+    let scale_args = "in_range=pc:out_range=tv:out_color_matrix=bt709:flags=bicubic+accurate_rnd";
+
+    let mut graph = filter::Graph::new();
+    let buffer = filter::find("buffer").ok_or_else(|| anyhow!("missing buffer filter"))?;
+    let scale = filter::find("scale").ok_or_else(|| anyhow!("missing scale filter"))?;
+    let format_filter = filter::find("format").ok_or_else(|| anyhow!("missing format filter"))?;
+    let buffersink =
+        filter::find("buffersink").ok_or_else(|| anyhow!("missing buffersink filter"))?;
+
+    let mut source = graph.add(&buffer, "in", &source_args)?;
+    let mut scale_ctx = graph.add(&scale, "scale", scale_args)?;
+    let mut fmt = graph.add(&format_filter, "fmt", "pix_fmts=yuv420p")?;
+    let mut sink = graph.add(&buffersink, "out", "")?;
+    source.link(0, &mut scale_ctx, 0);
+    scale_ctx.link(0, &mut fmt, 0);
+    fmt.link(0, &mut sink, 0);
+    graph
+        .validate()
+        .context("validating YUV tone-map graph")?;
+    Ok(graph)
+}
+
 /// True when an SDR BT.709 player would misinterpret the source, so the frame
 /// needs a transfer/primaries conversion (HLG/PQ or a wide-gamut BT.2020
 /// source) instead of just the scaler's YUV matrix conversion.
@@ -899,7 +983,10 @@ impl ToneMapper {
         let oetf = &self.oetf;
         let kind = self.kind;
         let gamut = self.gamut;
-        let peak = self.peak;
+        let peak = match kind {
+            TransferKind::Pq => TONE_PQ_PEAK,
+            _ => TONE_HLG_PEAK,
+        };
 
         let data = self.rgb.data_mut(0);
         let base = data.as_mut_ptr() as *mut u16;
