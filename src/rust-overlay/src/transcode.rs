@@ -798,9 +798,6 @@ struct ColorKey {
 /// white at ~203 cd/m²; mapping that to SDR white keeps mid-tones at the
 /// brightness viewers expect while the shoulder rolls highlights off.
 const TONE_REFERENCE_WHITE: f32 = 203.0;
-/// Head-room kept below SDR white so bright detail rolls off instead of
-/// clipping hard to 255.
-const TONE_HEADROOM: f32 = 0.9;
 const TONE_HLG_PEAK: f32 = 1000.0;
 const TONE_PQ_PEAK: f32 = 1000.0;
 const DECODE_LUT_SIZE: usize = 65536;
@@ -1007,11 +1004,14 @@ impl ToneMapper {
                         let idx = ((ys * OETF_LUT_SIZE as f32) as usize).min(OETF_LUT_SIZE);
                         let x = ootf[idx] / TONE_REFERENCE_WHITE;
                         let target = if x <= 1.0 {
-                            TONE_HEADROOM * x
+                            // Map HLG diffuse/reference white (203 nits) to SDR white.
+                            x
                         } else {
-                            let span = (peak / TONE_REFERENCE_WHITE - 1.0).max(1e-6);
-                            let u = ((x - 1.0) / span).clamp(0.0, 1.0);
-                            TONE_HEADROOM + (1.0 - TONE_HEADROOM) * (u * u * (3.0 - 2.0 * u))
+                            // Soft shoulder for highlights above reference white.
+                            // Compresses [1, peak/ref] into [1, 1.15) then clamps to 1.0,
+                            // preserving mid-tones while rolling off specular highlights.
+                            let over = x - 1.0;
+                            (1.0 + 0.15 * (1.0 - (-over / 0.15).exp())).min(1.0)
                         };
                         // Scaling scene-linear RGB by target/ys applies both the
                         // OOTF gain and the tone-map compression in one step.

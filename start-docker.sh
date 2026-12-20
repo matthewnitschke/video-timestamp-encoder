@@ -10,9 +10,14 @@ docker build -q \
 ENTRY=src/index.tsx
 [[ -f "$ENTRY" ]] || ENTRY=src/index.ts
 
-docker run --rm -it --init \
+run_tty=()
+[[ -t 0 ]] && run_tty+=(-i)
+[[ -t 1 ]] && run_tty+=(-t)
+
+docker run --rm "${run_tty[@]}" --init \
 	-p "${PORT:-3000}:3000" \
 	--user "$(id -u):$(id -g)" \
+	-e HOME=/tmp \
 	-e MEDIA_DIR=/media \
 	-e "TZ=${TZ:-UTC}" \
 	-e PARALLEL_JOBS \
