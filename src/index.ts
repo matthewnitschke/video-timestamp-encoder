@@ -5,10 +5,9 @@ import { convertToMp4 } from './convert.ts';
 import { readFile, readdir } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { streamSSE } from 'hono/streaming';
-import { burnOverlayRust, hasBurnedOverlay } from './burn-overlay.ts';
+import { burnOverlay } from './burn-overlay.ts';
 import { ProcessQueue } from './process-queue.ts';
 import { ConvertibleFilesMonitor } from './convertable-files-monitor.ts';
-import { concatenateYear, findOverlaidYears } from './concatenate.ts';
 import { getSettings, updateSettings } from './settings.ts';
 import { Logger } from 'tslog';
 
@@ -37,20 +36,10 @@ if (!DIR) throw Error('Missing MEDIA_DIR env var')
 
 const processQueue = new ProcessQueue<string>(
   async (file, signal) => {
-    let newFile = await convertToMp4(file, signal);
-    await burnOverlayRust(newFile, signal);
+    const newFile = await convertToMp4(file, signal);
+    await burnOverlay(newFile, signal);
   },
   getSettings().parallelJobs,
-)
-const concatenationQueue = new ProcessQueue<string>(
-  async (year) => {
-    try {
-      await concatenateYear(DIR, year)
-    } catch (error) {
-      log.error('concatenation job failed', { year, error })
-      throw error
-    }
-  },
 )
 const convertibleFilesMonitor = new ConvertibleFilesMonitor(DIR);
 
@@ -97,28 +86,6 @@ app.post('/stop', async (c) => {
   return c.text('ok');
 })
 
-app.post('/concatenate', async (c) => {
-  try {
-    const years = await findOverlaidYears(DIR)
-    log.info('enqueue concatenation', { years, queueSize: concatenationQueue.size, processing: concatenationQueue.processing })
-
-    if (years.length === 0) {
-      log.warn('no overlaid years found to concatenate', { dir: DIR })
-      return c.json({ ok: false, message: 'No overlaid years found to concatenate', years: [] }, 400)
-    }
-
-    void concatenationQueue.add(...years).catch((error) => {
-      // Individual job failures are also logged by the queue worker.
-      log.error('concatenation queue reported failure', { error })
-    })
-
-    return c.json({ ok: true, years });
-  } catch (error) {
-    log.error('failed to enqueue concatenation', { error, dir: DIR })
-    return c.json({ ok: false, message: error instanceof Error ? error.message : String(error) }, 500)
-  }
-})
-
 app.get('/settings', (c) => {
   return c.json(getSettings())
 })
@@ -132,33 +99,46 @@ app.post('/settings', async (c) => {
   return c.json(settings)
 })
 
-function formatTime(duration: Temporal.Duration | undefined) {
-  if (!duration) return '';
-
-  let hour = Math.abs(duration.hours);
-  let min = Math.abs(duration.minutes);
-  let sec = Math.abs(duration.seconds);
-
-  return `(${hour}hr ${min}min ${sec}sec)`
-}
-
 function buildStatus() {
-  const currentItem = processQueue.currentItem
-
   return {
     buildCommit: BUILD_COMMIT,
     buildDate: BUILD_DATE,
     queueSize: processQueue.size,
-    processingItem: processQueue.processing,
-    currentItem: currentItem ? path.basename(currentItem) : undefined,
-    runtime: formatTime(processQueue.currentRuntime) || undefined,
     parallelJobs: processQueue.concurrency,
     activeWorkers: processQueue.workerCount,
-    concatenating: concatenationQueue.processing,
-    concatenationYear: concatenationQueue.currentItem,
-    concatenationRuntime: formatTime(concatenationQueue.currentRuntime) || undefined,
     convertibleFilesCount: convertibleFilesMonitor.files.size,
     settings: getSettings(),
+    activeJobs: processQueue.activeItems.map((a) => ({
+      file: path.basename(a.item),
+      startedAt: a.startedAt.toString(),
+    })),
+    memory: readMemory(),
+  }
+}
+
+/** Read container RSS and system memory from /proc (Linux). Returns null on
+ * other platforms so the UI can hide the row cleanly. */
+function readMemory(): { rssMb: number; totalMb: number; usedMb: number } | null {
+  try {
+    const status = readFileSync('/proc/self/status', 'utf8')
+    const rssMatch = status.match(/^VmRSS:\s+(\d+)/m)
+    const rssKb = rssMatch ? Number(rssMatch[1]) : 0
+    const rssMb = Math.round(rssKb / 1024 * 10) / 10
+
+    const meminfo = readFileSync('/proc/meminfo', 'utf8')
+    const totalMatch = meminfo.match(/^MemTotal:\s+(\d+)/m)
+    const availMatch = meminfo.match(/^MemAvailable:\s+(\d+)/m)
+    const totalKb = totalMatch ? Number(totalMatch[1]) : 0
+    const availKb = availMatch ? Number(availMatch[1]) : totalKb
+    const usedKb = Math.max(0, totalKb - availKb)
+
+    return {
+      rssMb,
+      totalMb: Math.round(totalKb / 1024),
+      usedMb: Math.round(usedKb / 1024),
+    }
+  } catch {
+    return null
   }
 }
 

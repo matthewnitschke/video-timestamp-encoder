@@ -9,7 +9,7 @@ function parseParallelJobs(value: unknown, fallback: number): number {
 }
 
 const settings: AppSettings = {
-  parallelJobs: parseParallelJobs(process.env.PARALLEL_JOBS, 1),
+  parallelJobs: parseParallelJobs(process.env.PARALLEL_JOBS, 2),
 }
 
 export function getSettings(): AppSettings {
@@ -22,16 +22,3 @@ export function updateSettings(patch: Partial<Record<keyof AppSettings, unknown>
   return getSettings()
 }
 
-// Every clip is normalized to one canvas, frame rate, and audio format while the
-// date is burned in, so video-concat can join a whole year by stream copy
-// instead of re-encoding it.
-const NORMALIZATION_ARGS = [
-  '--width', '1920',
-  '--height', '1080',
-  '--fps', '30000/1001',
-  '--audio-rate', '48000',
-]
-
-export function overlayArgs(): string[] {
-  return [...NORMALIZATION_ARGS]
-}

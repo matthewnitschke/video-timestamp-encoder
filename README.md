@@ -20,13 +20,11 @@ It sets how many conversion/overlay jobs run at once (default `1`):
 | --- | --- | --- |
 | `PARALLEL_JOBS` | `2` | concurrent conversion/overlay jobs; default `1` |
 
-While it burns the date, the overlay always normalizes every clip to
-`1920x1080`, `30000/1001` fps, and AAC stereo 48 kHz. Portrait clips are
-pillarboxed with black bars. That makes each year's clips identical, so
-`video-concat` can join them by stream copy instead of re-encoding the whole
-year. Missing audio is filled with silence so every clip has the same streams.
-Concatenation writes a single `<year>.mp4` per year, with a chapter marker at
-the start of each clip.
+The overlay only burns `MM/DD/YYYY` into the upper-left corner. It keeps the
+source resolution, aspect ratio, frame timing, pixel format, color tags, and
+audio streams unchanged: no scaling, black bars, frame-rate conversion, or
+color/tone mapping. Rotated phone clips are turned upright (a lossless pixel
+rotation) so the date appears in the top-left of the displayed video.
 
 For a CPU-only server, start with:
 

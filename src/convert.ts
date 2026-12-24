@@ -40,6 +40,8 @@ export async function convertToMp4(filePath: string, signal?: AbortSignal): Prom
       'copy',
       '-c:a',
       'copy',
+      '-tag:v',
+      'hvc1',
       tempPath,
     ], signal)
 

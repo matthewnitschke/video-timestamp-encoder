@@ -1,16 +1,10 @@
 import { existsSync } from 'node:fs'
-import { mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
-import os from 'node:os'
+import { readdir, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { Logger } from 'tslog';
 import { run } from './utils.ts';
-import { overlayArgs } from './settings.ts';
 
-let log = new Logger({ name: 'burn-overlay' });
-
-const FFMPEG = process.env.FFMPEG ?? 'ffmpeg'
-const FFPROBE = process.env.FFPROBE ?? 'ffprobe'
-export const FONT = path.join(import.meta.dirname, 'B612Mono-Regular.ttf')
+const log = new Logger({ name: 'burn-overlay' });
 
 const OVERLAY_DIR = path.join(import.meta.dirname, 'rust-overlay')
 const RUST_OVERLAY =
@@ -68,74 +62,7 @@ async function removeOverlayPartials(filePath: string): Promise<void> {
   }
 }
 
-export async function burnOverlay(
-  filePath: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!filePath.toLowerCase().endsWith('.mp4')) return;
-
-  const dir = path.dirname(filePath);
-  const file = path.basename(filePath);
-
-  if (await hasBurnedOverlay(filePath)) {
-    log.info(`already burned, skipping`, filePath)
-    return
-  }
-
-  const label = await getCreationTime(filePath)
-  const workingPath = path.join(dir, `.${file}.in_progress.mp4`)
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'filename-overlay-'))
-  const textFile = path.join(tmpDir, 'label.txt')
-
-  log.info('burning', file, label)
-
-  try {
-    await writeFile(textFile, label, 'utf8')
-
-    const filter =
-      `drawtext=fontfile=${escapeFilterValue(FONT)}` +
-      `:textfile=${escapeFilterValue(textFile)}` +
-      ':x=w/48:y=h/48:fontsize=sqrt(w*w+h*h)/42' +
-      ':fontcolor=white'
-
-    await run(FFMPEG, [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-y',
-      '-i',
-      filePath,
-      '-map_metadata',
-      '0',
-      '-metadata',
-      'burned=1',
-      '-movflags',
-      'use_metadata_tags',
-      '-vf',
-      filter,
-      '-c:v',
-      'libx264',
-      '-crf',
-      '18',
-      '-preset',
-      'fast',
-      '-c:a',
-      'copy',
-      workingPath,
-    ], signal)
-
-    await rm(filePath)
-    await rename(workingPath, filePath)
-    await rememberBurned(filePath, true)
-  } catch (error) {
-    await rm(workingPath, { force: true }).catch(() => {})
-    throw error;
-  } finally {
-    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
-  }
-}
-
-export async function burnOverlayRust(filePath: string, signal?: AbortSignal): Promise<void> {
+export async function burnOverlay(filePath: string, signal?: AbortSignal): Promise<void> {
   log.info('burn overlay', filePath)
   if (!filePath.toLowerCase().endsWith('.mp4')) return;
 
@@ -152,10 +79,10 @@ export async function burnOverlayRust(filePath: string, signal?: AbortSignal): P
     )
   }
 
-  log.info('Burning overlay (rust)', filePath)
+  log.info('Burning overlay', filePath)
 
   try {
-    await run(RUST_OVERLAY, ['--in-place', '--quiet', ...overlayArgs(), filePath], signal)
+    await run(RUST_OVERLAY, ['--in-place', '--quiet', filePath], signal)
     await rememberBurned(filePath, true)
   } catch (error) {
     // A killed Rust process cannot run its own cleanup, so remove its temp file.
@@ -166,15 +93,7 @@ export async function burnOverlayRust(filePath: string, signal?: AbortSignal): P
   log.info(`Burned overlay: ${file}`)
 }
 
-
-async function getCreationTime(filePath: string): Promise<string> {
-  // 2025-01-21_19-50-09
-  let date = path.basename(filePath).split('_')[0];
-  let [year, month, day] = date.split('-');
-  return `${parseInt(month)}/${parseInt(day)}/${parseInt(year)}`
-}
-
-/** True when a file already carries an overlay, including concatenated files. */
+/** True when a file already carries a burned date overlay. */
 export async function hasBurnedOverlay(filePath: string): Promise<boolean> {
   let info
   try {
@@ -200,7 +119,7 @@ export async function hasBurnedOverlay(filePath: string): Promise<boolean> {
 
 async function probeBurnedOverlay(filePath: string): Promise<boolean> {
   try {
-    const stdout = await run(FFPROBE, [
+    const stdout = await run(process.env.FFPROBE ?? 'ffprobe', [
       '-v',
       'quiet',
       '-print_format',
@@ -214,8 +133,4 @@ async function probeBurnedOverlay(filePath: string): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-function escapeFilterValue(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'")
 }

@@ -7,9 +7,9 @@
 #
 # Optional environment:
 #   BIN        path to the release binary (default: target/release/video-date-overlay)
-#   ENCODERS   space separated encoders to benchmark (default: "auto videotoolbox")
+#   ENCODERS   space separated encoders to benchmark (default: "auto")
 #   CRF        crf for software passes (default: 18)
-#   PRESET     x264 preset (default: veryfast)
+#   PRESET     x264 preset (default: superfast)
 #   KEEP=1     keep generated outputs
 
 set -euo pipefail
@@ -21,8 +21,8 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BIN=${BIN:-$ROOT/target/release/video-date-overlay}
 FONT=${FONT:-$ROOT/fonts/B612Mono-Regular.ttf}
 CRF=${CRF:-18}
-PRESET=${PRESET:-veryfast}
-ENCODERS=${ENCODERS:-"auto videotoolbox"}
+PRESET=${PRESET:-superfast}
+ENCODERS=${ENCODERS:-auto}
 KEEP=${KEEP:-0}
 
 command -v ffmpeg >/dev/null || { echo "ffmpeg not found" >&2; exit 1; }

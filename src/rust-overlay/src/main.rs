@@ -107,11 +107,8 @@ fn report_benchmark(report: &transcode::Report) {
         report.font_size
     );
     println!("  encoder    : {}", report.encoder);
-    if let Some(rate) = report.audio_rate {
-        println!("  audio      : AAC {} Hz stereo", rate);
-    }
     if report.rotation != rotate::Rotation::None {
-        println!("  autorotate : {:?}", report.rotation);
+        println!("  rotation   : {:?}", report.rotation);
     }
     println!("  frames     : {}", report.frames);
     println!("  total      : {:.3}s ({:.1} fps)", seconds, fps);
@@ -125,6 +122,7 @@ fn report_benchmark(report: &transcode::Report) {
         ms(report.overlay),
         percent(report.overlay, report.elapsed)
     );
+    println!("  format     : {:8.1} ms", ms(report.scale));
     let encode = report.send + report.receive + report.write;
     println!(
         "  encode     : {:8.1} ms  ({:5.1}%)",

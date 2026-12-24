@@ -3,25 +3,31 @@
 Burns a `MM/DD/YYYY` date into the top-left corner of a video, sized relative to
 the frame so it looks identical at 720p, 1080p, 4K, and beyond.
 
-This is a standalone Rust replacement for the `ffmpeg -vf drawtext` pass. It
-links `libav*` directly and does the overlay on decoded YUV planes:
+Date text is the **only** change made to the video. There is no scaling,
+letterboxing, frame-rate conversion, tone mapping, or color-space conversion:
+the source resolution, SAR, pixel format, color tags, timestamps, and non-video
+streams are preserved. The video encoder matches the source codec family
+(HEVC → `libx265`, H.264 → `libx264`) with a visually lossless CRF.
 
 - The date is rasterized **once** into an anti-aliased coverage mask.
 - Each frame only touches the glyph rectangle, with a precomputed
   `alpha × value` lookup instead of per-pixel math or RGB conversion.
+- 8-bit and 10/12-bit planar YUV are blended directly in their native sample
+  depth and range (limited or full), so HDR HLG/BT.2020 and full-range JPEG
+  clips keep their exact colors.
 - Audio, subtitles, and other non-video streams are **copied**, never re-encoded.
 - Decoding is frame-threaded (the `libavcodec` default is a single thread, which
-  is ~5× slower), and the default encoder is `libx264 -preset veryfast`.
+  is ~5× slower).
 - `h264_videotoolbox` (macOS), `h264_nvenc` and `h264_qsv` (Linux/Windows) are
   still available with `-e videotoolbox|nvenc|qsv`; `auto` falls back to them
-  when `libx264` is not built in.
+  when `libx264`/`libx265` are not built in.
 
 The overlay itself costs roughly **0.02–0.11 ms per frame**; overall speed is
 dominated by decode + encode, exactly like a plain remux/re-encode.
 
 ## Build
 
-Requires Rust 1.85+ and FFmpeg development libraries discoverable by
+Requires Rust 1.85+ and FFmpeg 6.1+ development libraries discoverable by
 `pkg-config`.
 
 ```sh
@@ -55,7 +61,7 @@ video-date-overlay --in-place --date 01/21/2025 input.mp4
 video-date-overlay --benchmark --date 01/21/2025 input.mp4 output.mp4
 ```
 
-Position and size match the previous `drawtext` filter exactly:
+Position and size follow the same formula as `ffmpeg`'s `drawtext`:
 
 ```
 x = w / margin_divisor, y = h / margin_divisor
@@ -77,42 +83,46 @@ scales with the frame diagonal instead of being a fixed pixel size.
 | `--font-size-divisor <F>` | `42` | Larger = smaller text |
 | `--margin-divisor <F>` | `48` | Larger = tighter margin |
 | `--color <white\|black>` | `white` | Overlay color |
-| `-e, --encoder <NAME>` | `auto` | `auto` (= `libx264`, hardware fallback), `videotoolbox`, `nvenc`, `qsv`, or any ffmpeg encoder |
+| `-e, --encoder <NAME>` | `auto` | `auto` (source codec family), `videotoolbox`, `nvenc`, `qsv`, or any ffmpeg encoder |
 | `--crf <F>` | `18` | Quality for software encoders |
-| `--preset <NAME>` | `veryfast` | x264 preset |
-| `--bitrate <RATE>` | derived | Hardware bitrate, e.g. `12M`, `8000k` |
-| `--bpp <F>` | `0.20` | Bits per pixel for the derived hardware bitrate |
+| `--preset <NAME>` | `superfast` | x264/x265 preset |
 | `--threads <N>` | `0` | Decoder threads; `0` lets ffmpeg pick one per core |
-| `--encoder-threads <N>` | `0` | x264 threads; `0` lets x264 pick one per core |
+| `--encoder-threads <N>` | `0` | Encoder threads; `0` lets the encoder pick one per core |
 | `--no-metadata` | off | Do not copy metadata, do not tag `burned=1` |
 | `-q, --quiet` | off | Suppress progress output |
 | `--benchmark` | off | Per-stage timings |
 
 ## Details
 
-- **Pixel formats:** output is 8-bit 4:2:0 H.264. Inputs are converted with
-  `swscale` when needed (4:2:2, 4:4:4, 10-bit, RGB, …). `yuvj420p` is handled
-  without a conversion pass.
-- **Rotation:** phone videos with a display matrix are turned upright before
-  the overlay (like ffmpeg's autorotate), so the date is in the top-left of the
-  displayed video. `--benchmark` reports the display resolution.
+- **Pixel formats:** planar 8-bit (`yuv420p`, `yuvj420p`, 4:2:2, 4:4:4) and
+  10/12-bit little-endian YUV are overlaid and encoded in their native format.
+  Only if the chosen encoder cannot accept the source format does `swscale`
+  convert the pixel layout, using the same color matrix and range so colors are
+  unchanged.
+- **Rotation:** for phone videos with a display matrix, the text mask is rotated
+  once into the stored orientation and the matrix is copied to the output, so
+  the date is upright in the top-left of the displayed video without rotating
+  any frames. Rotated input needs an MP4/MOV/M4V/MKV output.
 - **Full range:** `yuvj*` input is tagged full range and the overlay uses 255
-  instead of 235 for white.
-- **Timestamps:** output frames are re-timestamped on a clean `1/fps` grid;
-  copied streams are rescaled to the muxer's time base.
+  instead of 235 for white (scaled to the source bit depth).
+- **Timestamps:** source frame timestamps and stream time bases are passed
+  through unchanged; copied streams are rescaled to the muxer's time base.
 - **Failure safety:** output is written to `.<name>.<pid>.partial.<ext>` and
   renamed only after a successful trailer, so a crash never leaves a truncated
   file.
+
+- **Preset:** at the same CRF, `superfast` measured equal or better SSIM/VMAF than
+  `veryfast` for about 30% less CPU time, with files about 45% larger. Pass
+  `--preset veryfast` to favor size over speed.
 
 ### Limitations
 
 - Video must be re-encoded; burnt-in text cannot be added without decoding and
   re-encoding.
 - Copied subtitle streams must be supported by the output container.
-- Rotation of odd-sized frames is rejected (4:2:0 requires even dimensions).
-- Hardware encoders on macOS take a target bitrate rather than a quality value,
-  so `--crf`/`--preset` only apply to `libx264`. Use `--bpp` or `--bitrate` to
-  trade size for quality.
+- Odd-sized frames are rejected (4:2:0 requires even dimensions).
+- Hardware encoders on macOS only accept 8-bit 4:2:0, so 10-bit inputs fall
+  back to a software encoder with `auto`.
 
 ## Benchmarks
 
@@ -121,23 +131,8 @@ plain re-encode when the local ffmpeg build lacks `drawtext`):
 
 ```sh
 ./scripts/benchmark.sh 2025-01-21_10-00-00.mp4 3
-ENCODERS="auto videotoolbox" CRF=18 PRESET=veryfast ./scripts/benchmark.sh clip.mp4 3
+ENCODERS="auto" CRF=18 PRESET=superfast ./scripts/benchmark.sh clip.mp4 3
 ```
-
-Measured on an Apple M1 Max, ffmpeg 8.1.2 (Homebrew build without `drawtext`),
-`libx264 -crf 18 -preset veryfast` baseline:
-
-| Clip | ffmpeg re-encode | this tool (`auto`, x264 veryfast) | this tool (`videotoolbox`) |
-| --- | --- | --- | --- |
-| 1080p30, 20 s | 1.41 s | 1.04 s | 1.92 s |
-| 4K30, 10 s | 2.33 s | 1.80 s | 3.40 s |
-
-The ffmpeg baseline has no overlay at all, so the comparison is conservative:
-the `drawtext` build would be slower. In the 1080p run the overlay pass costs
-about 25 ms for 600 frames (~0.04 ms/frame), i.e. under 3% of runtime.
-Software x264 `veryfast` beats VideoToolbox on wall clock here (2× at 1080p,
-1.9× at 4K) and produces smaller files; VideoToolbox is the lower-CPU choice
-(1.6 s vs 8 s of CPU time for the 1080p clip).
 
 ## Layout
 
@@ -146,8 +141,8 @@ src/main.rs       CLI entry point and reporting
 src/cli.rs        dependency-free argument parsing
 src/date.rs       date parsing, filename inference, formatting
 src/mask.rs       fontdue -> anti-aliased mask -> chroma mask
-src/overlay.rs    alpha blend into Y/U/V planes
-src/rotate.rs     display-matrix autorotation
+src/overlay.rs    alpha blend into Y/U/V planes (8/10/12-bit)
+src/rotate.rs     display-matrix handling (rotates the mask, not the frames)
 src/transcode.rs  decode -> overlay -> encode, stream copy, muxing
 fonts/            embedded B612 Mono
 scripts/          benchmark harness

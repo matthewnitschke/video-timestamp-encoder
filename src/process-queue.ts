@@ -73,6 +73,11 @@ export class ProcessQueue<T> {
     return this.runtime
   }
 
+  /** All items currently being processed with their start times, in insertion order. */
+  get activeItems(): ReadonlyArray<{ item: T; startedAt: Temporal.Instant }> {
+    return this.active.map((a) => ({ item: a.item, startedAt: a.startedAt }))
+  }
+
   /** The desired number of concurrent workers. */
   get concurrency(): number {
     return this.targetConcurrency

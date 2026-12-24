@@ -5,23 +5,72 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Video queue</title>
   <style>
-    body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2rem; }
-    pre { white-space: pre-wrap; }
-    fieldset { margin-top: 1.5rem; max-width: 40rem; }
+    body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2rem; max-width: 48rem; }
+    pre { white-space: pre-wrap; margin: 0; }
+    fieldset { margin-top: 1.5rem; }
     label { display: grid; gap: 0.25rem; margin: 0.75rem 0; }
     input { font: inherit; padding: 0.25rem 0.4rem; }
     small { display: block; color: #555; font-size: 12px; line-height: 1.4; font-weight: normal; }
-    .row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.75rem; }
+    .row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.75rem; flex-wrap: wrap; }
     .muted { color: #555; }
+    .controls { display: flex; gap: 0.5rem; margin: 0.5rem 0; }
+    button { font: inherit; padding: 0.35rem 0.75rem; }
+    button:disabled { opacity: 0.5; }
+
+    .summary {
+      margin: 0.75rem 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.25rem 1.5rem;
+      align-items: baseline;
+    }
+    .summary .label { color: #555; }
+    .mem-row { display: contents; }
+    @media (max-width: 40rem) {
+      .mem-row { width: 100%; margin-top: 0.25rem; }
+    }
+
+    .jobs { margin-top: 1rem; }
+    .jobs h2 { font: 600 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0 0 0.5rem; color: #333; }
+    .job {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 0.5rem 1rem;
+      padding: 0.4rem 0.5rem;
+      border-left: 3px solid #4a90d9;
+      background: #f7f9fb;
+      margin-bottom: 0.4rem;
+      align-items: baseline;
+    }
+    .job .file { overflow-wrap: anywhere; min-width: 0; }
+    .job .elapsed { color: #333; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    .empty { color: #888; font-style: italic; }
   </style>
 </head>
 <body>
   <h1>Video queue</h1>
   <p id="build-info" class="muted"></p>
-  <pre id="status">Connecting…</pre>
-  <button id="process">Process</button>
-  <button id="stop" disabled>Stop</button>
-  <button id="concatenate">Concatenate</button>
+
+  <div class="summary" id="summary">
+    <span class="label">Queue:</span> <span id="sum-queue">—</span>
+    <span id="mem-row" class="mem-row">
+      <span class="label">Container:</span> <span id="sum-rss">—</span>
+      <span class="label">System:</span> <span id="sum-mem">—</span>
+    </span>
+  </div>
+
+  <div class="controls">
+    <button id="process" disabled>Process</button>
+    <button id="stop" disabled>Stop</button>
+  </div>
+
+  <section class="jobs" id="jobs-section" aria-live="polite">
+    <h2 id="jobs-heading">Active jobs</h2>
+    <div id="jobs-list">
+      <p class="empty">No jobs running.</p>
+    </div>
+  </section>
 
   <fieldset>
     <legend>Settings</legend>
@@ -39,17 +88,21 @@
   </fieldset>
 
   <script>
-    const status = document.getElementById('status')
     const buildInfo = document.getElementById('build-info')
     const processButton = document.getElementById('process')
     const stopButton = document.getElementById('stop')
-    const concatenateButton = document.getElementById('concatenate')
     const settingsForm = document.getElementById('settings-form')
     const settingsStatus = document.getElementById('settings-status')
+    const jobsList = document.getElementById('jobs-list')
+    const jobsHeading = document.getElementById('jobs-heading')
     const source = new EventSource('/')
-    let concatenatePending = false
     let stopPending = false
     let settingsDirty = false
+
+    // Client-side tick so elapsed times update every second without waiting
+    // for SSE refreshes.
+    let lastStatus = null
+    const tickHandle = setInterval(renderJobs, 1000)
 
     const settingFields = ['parallelJobs']
 
@@ -73,6 +126,20 @@
       const date = new Date(value)
       if (Number.isNaN(date.getTime())) return value
       return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+    }
+
+    function formatElapsed(startedAtISO) {
+      if (!startedAtISO) return '—'
+      const started = new Date(startedAtISO).getTime()
+      if (Number.isNaN(started)) return '—'
+      const ms = Math.max(0, Date.now() - started)
+      const totalSec = Math.floor(ms / 1000)
+      const h = Math.floor(totalSec / 3600)
+      const m = Math.floor((totalSec % 3600) / 60)
+      const s = totalSec % 60
+      if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`
+      if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`
+      return `${s}s`
     }
 
     for (const field of settingFields) {
@@ -102,69 +169,97 @@
       }
     })
 
-    source.addEventListener('status', (event) => {
-      const update = JSON.parse(event.data)
-      const runtime = update.runtime ? ' ' + update.runtime : ''
-      const item = update.currentItem ? ' — ' + update.currentItem : ''
-      const concatenateRuntime = update.concatenationRuntime ? ' ' + update.concatenationRuntime : ''
-      const concatenationYear = update.concatenationYear ? ' — ' + update.concatenationYear : ''
+    function renderSummary(update) {
+      document.getElementById('sum-queue').textContent = update.queueSize ?? '?'
+      const mem = update?.memory
+      if (mem) {
+        document.getElementById('mem-row').style.display = 'contents'
+        document.getElementById('sum-rss').textContent = `${mem.rssMb} MB`
+        document.getElementById('sum-mem').textContent = `${mem.usedMb} / ${mem.totalMb} MB`
+      } else {
+        document.getElementById('mem-row').style.display = 'none'
+      }
+    }
 
-      buildInfo.textContent =
-        'Build ' + (update.buildCommit ?? 'unknown') +
-        ' · Compiled ' + formatBuildDate(update.buildDate)
-      buildInfo.title = 'commit ' + (update.buildCommit ?? 'unknown') + ' at ' + (update.buildDate ?? 'unknown')
+    function renderJobs() {
+      const update = lastStatus
+      const jobs = update?.activeJobs ?? []
 
-      status.textContent = [
-        'Queue size: ' + update.queueSize,
-        update.processingItem ? 'Processing:' + runtime + item : 'Processing: none',
-        'Parallel jobs: ' + (update.parallelJobs ?? '?') + ' (active workers: ' + (update.activeWorkers ?? '?') + ')',
-        update.concatenating || concatenatePending
-          ? 'Concatenating:' + concatenateRuntime + concatenationYear
-          : 'Concatenating: none'
-      ].join('\n')
+      jobsHeading.textContent = jobs.length === 1
+        ? '1 active job'
+        : `Active jobs (${jobs.length})`
 
-      const isProcessing = !!update.processingItem || update.queueSize > 0;
+      if (jobs.length === 0) {
+        jobsList.innerHTML = '<p class="empty">No jobs running.</p>'
+        return
+      }
+
+      jobsList.innerHTML = jobs.map((job, i) => `
+        <div class="job">
+          <div class="file">${escapeHtml(job.file)}</div>
+          <div class="elapsed">${formatElapsed(job.startedAt)}</div>
+        </div>
+      `).join('')
+    }
+
+    function escapeHtml(value) {
+      return String(value)
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;')
+    }
+
+    function renderControls(update) {
+      const isProcessing = (update.activeJobs?.length ?? 0) > 0 || update.queueSize > 0
       if (isProcessing) {
-        processButton.textContent = `Processing...`
+        processButton.textContent = 'Processing…'
         processButton.disabled = true
       } else {
         processButton.disabled = false
-        processButton.textContent = `Process ${update.convertibleFilesCount > 0 ? `(${update.convertibleFilesCount})` : ''}`
+        const pending = update.convertibleFilesCount ?? 0
+        processButton.textContent = `Process${pending > 0 ? ` (${pending})` : ''}`
       }
 
       stopButton.disabled = !isProcessing || stopPending
-      stopButton.textContent = stopPending ? 'Stopping...' : 'Stop'
+      stopButton.textContent = stopPending ? 'Stopping…' : 'Stop'
+    }
 
-      const isConcatenating = !!update.concatenating || concatenatePending;
-      concatenateButton.textContent = isConcatenating ? 'Concatenating...' : 'Concatenate'
-      concatenateButton.disabled = isConcatenating
+    source.addEventListener('status', (event) => {
+      lastStatus = JSON.parse(event.data)
 
-      if (!settingsDirty && update.settings) {
-        setSettingsForm(update.settings)
+      buildInfo.textContent =
+        'Build ' + (lastStatus.buildCommit ?? 'unknown') +
+        ' · Compiled ' + formatBuildDate(lastStatus.buildDate)
+      buildInfo.title = 'commit ' + (lastStatus.buildCommit ?? 'unknown') + ' at ' + (lastStatus.buildDate ?? 'unknown')
+
+      renderSummary(lastStatus)
+      renderJobs()
+      renderControls(lastStatus)
+
+      if (!settingsDirty && lastStatus.settings) {
+        setSettingsForm(lastStatus.settings)
       }
     })
 
     source.onerror = () => {
-      status.textContent = 'Connection lost. Reconnecting…'
+      lastStatus = null
+      document.getElementById('sum-queue').textContent = '—'
+      document.getElementById('mem-row').style.display = 'none'
+      jobsHeading.textContent = 'Active jobs'
+      jobsList.innerHTML = '<p class="empty">Connection lost. Reconnecting…</p>'
     }
 
     processButton.addEventListener('click', () => {
-      fetch('/process', {method: 'post'})
+      fetch('/process', { method: 'post' })
     })
 
     stopButton.addEventListener('click', () => {
       if (stopPending) return
       stopPending = true
-      fetch('/stop', {method: 'post'}).finally(() => {
+      fetch('/stop', { method: 'post' }).finally(() => {
         stopPending = false
-      })
-    })
-
-    concatenateButton.addEventListener('click', () => {
-      if (concatenatePending) return
-      concatenatePending = true
-      fetch('/concatenate', {method: 'post'}).finally(() => {
-        concatenatePending = false
       })
     })
   </script>

@@ -1,14 +1,13 @@
 //! Display-matrix (phone rotation) handling.
 //!
 //! Camera files often store landscape frames plus a rotation matrix telling
-//! players to turn them upright. The `drawtext` pipeline this tool replaces
-//! autorotates before filtering, so the burned date ends up in the top-left of
-//! the *displayed* video. To match that, rotated inputs are turned upright here
-//! and the output carries no rotation metadata.
+//! players to turn them upright. Rather than rotating every frame, the text mask
+//! is rotated once into the stored orientation and the matrix is copied to the
+//! output, so the player's own rotation puts the date upright in the top-left.
 
-use anyhow::{bail, Result};
-use ffmpeg::frame;
-use ffmpeg::format::Pixel;
+use anyhow::{Context, Result};
+
+use crate::mask::Mask;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rotation {
@@ -53,76 +52,41 @@ impl Rotation {
         matches!(self, Rotation::Clockwise90 | Rotation::Clockwise270)
     }
 
-    /// Produce an upright frame. Returns `None` when no rotation is needed.
-    ///
-    /// Only planar 8-bit YUV frames are supported, which is what the pipeline
-    /// normalizes to before calling this.
-    pub fn apply(self, src: &frame::Video) -> Result<Option<frame::Video>> {
-        if self == Rotation::None {
-            return Ok(None);
-        }
-        if src.format() != Pixel::YUV420P {
-            bail!("internal error: rotation expects yuv420p frames");
-        }
-
-        let (src_w, src_h) = (src.width(), src.height());
-        let (dst_w, dst_h) = if self.swapped() {
-            (src_h, src_w)
-        } else {
-            (src_w, src_h)
+    /// Turn an upright mask placed at `(x, y)` in display coordinates into the
+    /// equivalent mask and position in stored-frame coordinates.
+    pub fn to_stored(
+        self,
+        mask: Mask,
+        x: usize,
+        y: usize,
+        stored_w: usize,
+        stored_h: usize,
+    ) -> Result<(Mask, usize, usize)> {
+        let (w, h) = (mask.width, mask.height);
+        let from_end = |size: usize, offset: usize, len: usize| {
+            size.checked_sub(offset + len)
+                .context("overlay text does not fit in the frame")
         };
-        if dst_w % 2 != 0 || dst_h % 2 != 0 {
-            bail!(
-                "cannot rotate {src_w}x{src_h} video: yuv420p needs even dimensions"
-            );
-        }
+        let at = |dx: usize, dy: usize| mask.data[dy * w + dx];
 
-        let mut dst = frame::Video::new(Pixel::YUV420P, dst_w, dst_h);
-        for plane in 0..3 {
-            let sw = src.plane_width(plane) as usize;
-            let sh = src.plane_height(plane) as usize;
-            let sstride = src.stride(plane);
-            let dstride = dst.stride(plane);
-
-            let sdata = src.data(plane);
-            let ddata = dst.data_mut(plane);
-
-            match self {
-                // dst(sh - 1 - y, x) = src(x, y)
-                Rotation::Clockwise90 => {
-                    for y in 0..sh {
-                        let src_row = y * sstride;
-                        let dst_x = sh - 1 - y;
-                        for x in 0..sw {
-                            ddata[x * dstride + dst_x] = sdata[src_row + x];
-                        }
-                    }
-                }
-                // dst(y, sw - 1 - x) = src(x, y)
-                Rotation::Clockwise270 => {
-                    for y in 0..sh {
-                        let src_row = y * sstride;
-                        let dst_x = y;
-                        for x in 0..sw {
-                            ddata[(sw - 1 - x) * dstride + dst_x] = sdata[src_row + x];
-                        }
-                    }
-                }
-                // dst(x, y) = src(sw - 1 - x, sh - 1 - y)
-                Rotation::Clockwise180 => {
-                    for y in 0..sh {
-                        let src_row = (sh - 1 - y) * sstride;
-                        let dst_row = y * dstride;
-                        for x in 0..sw {
-                            ddata[dst_row + x] = sdata[src_row + sw - 1 - x];
-                        }
-                    }
-                }
-                Rotation::None => unreachable!(),
-            }
-        }
-
-        Ok(Some(dst))
+        Ok(match self {
+            Rotation::None => (mask, x, y),
+            Rotation::Clockwise90 => (
+                Mask::from_fn(h, w, |cx, cy| at(w - 1 - cy, cx)),
+                y,
+                from_end(stored_h, x, w)?,
+            ),
+            Rotation::Clockwise180 => (
+                Mask::from_fn(w, h, |cx, cy| at(w - 1 - cx, h - 1 - cy)),
+                from_end(stored_w, x, w)?,
+                from_end(stored_h, y, h)?,
+            ),
+            Rotation::Clockwise270 => (
+                Mask::from_fn(h, w, |cx, cy| at(cy, h - 1 - cx)),
+                from_end(stored_w, y, h)?,
+                x,
+            ),
+        })
     }
 }
 
@@ -130,71 +94,50 @@ impl Rotation {
 mod tests {
     use super::*;
 
-    fn frame_with_quadrants(w: u32, h: u32) -> frame::Video {
-        // Y plane is filled with 1..=4 in reading order, chroma 128.
-        let mut frame = frame::Video::new(Pixel::YUV420P, w, h);
-        {
-            let stride = frame.stride(0);
-            let data = frame.data_mut(0);
-            for y in 0..h as usize {
-                for x in 0..w as usize {
-                    let quadrant = (y >= h as usize / 2) as usize * 2
-                        + (x >= w as usize / 2) as usize;
-                    data[y * stride + x] = (quadrant + 1) as u8;
-                }
+    /// Place a 3x2 mask at display (1, 2), then rotate the stored frame the way
+    /// a player would and check that the mask is upright at (1, 2).
+    fn check(rotation: Rotation) {
+        let (sw, sh) = (12usize, 8usize);
+        let mask = Mask::from_fn(3, 2, |x, y| (y * 3 + x + 1) as u8);
+        let (m, mx, my) = rotation.to_stored(mask, 1, 2, sw, sh).unwrap();
+        let (dw, dh) = if rotation.swapped() { (sh, sw) } else { (sw, sh) };
+        let mut display = vec![0u8; dw * dh];
+        for cy in 0..m.height {
+            for cx in 0..m.width {
+                let (x, y) = (mx + cx, my + cy);
+                let (dx, dy) = match rotation {
+                    Rotation::None => (x, y),
+                    Rotation::Clockwise90 => (sh - 1 - y, x),
+                    Rotation::Clockwise180 => (sw - 1 - x, sh - 1 - y),
+                    Rotation::Clockwise270 => (y, sw - 1 - x),
+                };
+                display[dy * dw + dx] = m.data[cy * m.width + cx];
             }
         }
-        for plane in 1..3 {
-            let stride = frame.stride(plane);
-            let height = frame.plane_height(plane) as usize;
-            let width = frame.plane_width(plane) as usize;
-            frame.data_mut(plane)[..stride * height].fill(128);
-            let _ = width;
+        let mut expected = vec![0u8; dw * dh];
+        for y in 0..2 {
+            for x in 0..3 {
+                expected[(y + 2) * dw + x + 1] = (y * 3 + x + 1) as u8;
+            }
         }
-        frame
-    }
-
-    fn quadrants(frame: &frame::Video) -> [u8; 4] {
-        let w = frame.width() as usize;
-        let h = frame.height() as usize;
-        let stride = frame.stride(0);
-        let data = frame.data(0);
-        let at = |x: usize, y: usize| data[y * stride + x];
-        [
-            at(w / 4, h / 4),
-            at(3 * w / 4, h / 4),
-            at(w / 4, 3 * h / 4),
-            at(3 * w / 4, 3 * h / 4),
-        ]
+        assert_eq!(display, expected, "{rotation:?}");
     }
 
     #[test]
-    fn clockwise_90_moves_bottom_left_to_top_left() {
-        let src = frame_with_quadrants(8, 4);
-        let dst = Rotation::Clockwise90.apply(&src).unwrap().unwrap();
-        assert_eq!((dst.width(), dst.height()), (4, 8));
-        // Original quadrants: TL=1 TR=2 BL=3 BR=4.
-        assert_eq!(quadrants(&dst), [3, 1, 4, 2]);
+    fn mask_displays_upright_for_every_rotation() {
+        for rotation in [
+            Rotation::None,
+            Rotation::Clockwise90,
+            Rotation::Clockwise180,
+            Rotation::Clockwise270,
+        ] {
+            check(rotation);
+        }
     }
 
     #[test]
-    fn clockwise_180_flips_both_axes() {
-        let src = frame_with_quadrants(8, 4);
-        let dst = Rotation::Clockwise180.apply(&src).unwrap().unwrap();
-        assert_eq!(quadrants(&dst), [4, 3, 2, 1]);
-    }
-
-    #[test]
-    fn clockwise_270_moves_top_right_to_top_left() {
-        let src = frame_with_quadrants(8, 4);
-        let dst = Rotation::Clockwise270.apply(&src).unwrap().unwrap();
-        assert_eq!((dst.width(), dst.height()), (4, 8));
-        assert_eq!(quadrants(&dst), [2, 4, 1, 3]);
-    }
-
-    #[test]
-    fn none_is_a_no_op() {
-        let src = frame_with_quadrants(8, 4);
-        assert!(Rotation::None.apply(&src).unwrap().is_none());
+    fn oversized_text_is_an_error() {
+        let mask = Mask::from_fn(20, 2, |_, _| 255);
+        assert!(Rotation::Clockwise90.to_stored(mask, 1, 1, 12, 8).is_err());
     }
 }
