@@ -5,7 +5,7 @@ BUILD_COMMIT="${BUILD_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo u
 docker build -q \
 	--build-arg "BUILD_COMMIT=$BUILD_COMMIT" \
 	--build-arg "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-	-t home-videos-server:dev .
+	-t home-videos-processor:dev .
 
 ENTRY=src/index.tsx
 [[ -f "$ENTRY" ]] || ENTRY=src/index.ts
@@ -23,4 +23,4 @@ docker run --rm "${run_tty[@]}" --init \
 	-e PARALLEL_JOBS \
 	-v "$PWD/src:/app/src" \
 	-v "$PWD/testdata:/media" \
-	home-videos-server:dev pnpm tsx --watch "$ENTRY"
+	home-videos-processor:dev pnpm tsx --watch "$ENTRY"

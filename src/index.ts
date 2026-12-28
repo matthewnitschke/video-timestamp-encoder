@@ -2,12 +2,16 @@ import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import path from 'node:path';
 import { convertToMp4 } from './convert.ts';
-import { readFile, readdir } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
+import { createReadStream, readFileSync } from 'node:fs'
+import { Readable } from 'node:stream'
 import { streamSSE } from 'hono/streaming';
 import { burnOverlay } from './burn-overlay.ts';
+import { concatenateFolder, DEFAULT_OUTPUT } from './concatenate.ts';
+import { VIDEO_MIME_TYPES } from './trim.ts';
 import { ProcessQueue } from './process-queue.ts';
-import { ConvertibleFilesMonitor } from './convertable-files-monitor.ts';
+import { MediaIndex } from './media-index.ts';
+import { readTrimState, updateTrimFile } from './trim-state.ts';
 import { getSettings, updateSettings } from './settings.ts';
 import { Logger } from 'tslog';
 
@@ -33,6 +37,33 @@ const BUILD_DATE = process.env.BUILD_DATE ?? BUILD_INFO.date ?? 'unknown'
 
 const DIR = process.env.MEDIA_DIR
 if (!DIR) throw Error('Missing MEDIA_DIR env var')
+const RESOLVED_DIR = path.resolve(DIR)
+
+/** Resolve a folder query parameter inside MEDIA_DIR, or undefined if invalid. */
+function folderPath(folder?: string): string | undefined {
+  if (!folder) return RESOLVED_DIR
+  const target = path.resolve(RESOLVED_DIR, folder)
+  if (target !== RESOLVED_DIR && !target.startsWith(RESOLVED_DIR + path.sep)) {
+    return undefined
+  }
+  return target
+}
+
+/** Validate an output filename so it stays inside the chosen folder. */
+function outputName(value?: string): string | undefined {
+  const name = value?.trim() || DEFAULT_OUTPUT
+  if (
+    name !== path.basename(name) ||
+    name.startsWith('.') ||
+    name.includes('\\') ||
+    name.includes('\0')
+  ) {
+    return undefined
+  }
+  return name
+}
+
+type ConcatenationJob = { folder: string; output: string }
 
 const processQueue = new ProcessQueue<string>(
   async (file, signal) => {
@@ -41,7 +72,13 @@ const processQueue = new ProcessQueue<string>(
   },
   getSettings().parallelJobs,
 )
-const convertibleFilesMonitor = new ConvertibleFilesMonitor(DIR);
+const concatenationQueue = new ProcessQueue<ConcatenationJob>(
+  async (job, signal) => {
+    await concatenateFolder(job.folder, signal, job.output)
+  },
+  1,
+)
+const mediaIndex = new MediaIndex(DIR);
 
 const app = new Hono()
 
@@ -59,7 +96,7 @@ app.get('/', (c) => {
     const publish = async () => {
       await stream.writeSSE({
         event: 'status',
-        data: JSON.stringify(buildStatus()),
+        data: JSON.stringify(await buildStatus()),
       })
     }
 
@@ -75,38 +112,152 @@ app.get('/', (c) => {
 
 app.post('/process', async (c) => {
   const folder = c.req.query('folder') || undefined
-  const files = convertibleFilesMonitor.filesInFolder(folder)
+  const files = await mediaIndex.convertibleInFolder(folder)
   processQueue.add(...files)
 
   return c.text('ok');
 })
 
-app.get('/folders', (c) => {
-  const allFiles = convertibleFilesMonitor.files
-  const folderCounts = new Map<string, number>()
-  let rootCount = 0
-
-  for (const file of allFiles) {
-    const relative = path.relative(convertibleFilesMonitor.dir, file)
-    const parts = relative.split(path.sep)
-    if (parts.length === 1) {
-      rootCount++
-    } else {
-      const folder = parts[0]
-      folderCounts.set(folder, (folderCounts.get(folder) ?? 0) + 1)
-    }
+app.post('/concatenate', async (c) => {
+  const targetDir = folderPath(c.req.query('folder') || undefined)
+  const output = outputName(c.req.query('output') || undefined)
+  if (!targetDir || !output) {
+    return c.json({ ok: false, message: 'Invalid folder or output file name' }, 400)
   }
 
-  return c.json({
-    folders: convertibleFilesMonitor.folders,
-    counts: Object.fromEntries(folderCounts),
-    rootCount,
-  })
+  try {
+    const files = await mediaIndex.concatFilesInFolder(c.req.query('folder') || undefined)
+    if (files.length === 0) {
+      return c.json({ ok: false, message: `No .mp4 files with burned metadata found in ${targetDir}` }, 400)
+    }
+
+    void concatenationQueue.add({ folder: targetDir, output }).catch((error) => {
+      if (error instanceof Error && error.name === 'AbortError') return
+      log.error('concatenation job failed', { folder: targetDir, output, error })
+    })
+
+    return c.json({ ok: true, clips: files.length, output })
+  } catch (error) {
+    log.error('failed to start concatenation', { folder: targetDir, output, error })
+    return c.json(
+      { ok: false, message: error instanceof Error ? error.message : String(error) },
+      500,
+    )
+  }
+})
+
+app.get('/folders', async (c) => {
+  return c.json(await mediaIndex.summary())
+})
+
+app.get('/trim-files', (c) => {
+  const month = c.req.query('month') || c.req.query('folder')
+  if (month && !folderPath(month)) {
+    return c.json({ ok: false, message: 'Invalid month', files: [] }, 400)
+  }
+
+  return c.json({ files: mediaIndex.videoFilesInFolder(month) })
+})
+
+app.get('/trim-state', async (c) => {
+  const month = c.req.query('month')
+  const targetDir = month ? folderPath(month) : undefined
+  if (!month || !targetDir) {
+    return c.json({ ok: false, message: 'Invalid month' }, 400)
+  }
+
+  return c.json(await readTrimState(targetDir))
+})
+
+app.post('/trim-state', async (c) => {
+  const month = c.req.query('month')
+  const targetDir = month ? folderPath(month) : undefined
+  if (!month || !targetDir) {
+    return c.json({ ok: false, message: 'Invalid month' }, 400)
+  }
+
+  const body = await c.req.json<{ file?: unknown; deleted?: unknown }>().catch(() => null)
+  if (!body || typeof body.file !== 'string' || typeof body.deleted !== 'boolean') {
+    return c.json({ ok: false, message: 'Invalid request body' }, 400)
+  }
+  if (!mediaIndex.videoFilesInFolder(month).includes(body.file)) {
+    return c.json({ ok: false, message: 'File not found' }, 404)
+  }
+
+  return c.json(await updateTrimFile(targetDir, body.file, { deleted: body.deleted }))
+})
+
+app.get('/trim-media', async (c) => {
+  const month = c.req.query('month')
+  const file = c.req.query('file')
+  const targetDir = month ? folderPath(month) : undefined
+  if (!targetDir || !file) {
+    return c.text('Invalid month or file', 400)
+  }
+
+  let filePath: string
+  let size: number
+  try {
+    const files = mediaIndex.videoFilesInFolder(month)
+    if (!files.includes(file)) return c.text('Not found', 404)
+    filePath = path.join(targetDir, ...file.split('/'))
+    if (!filePath.startsWith(path.resolve(targetDir) + path.sep)) {
+      return c.text('Not found', 404)
+    }
+    const info = await stat(filePath)
+    if (!info.isFile()) return c.text('Not found', 404)
+    size = info.size
+  } catch {
+    return c.text('Not found', 404)
+  }
+
+  c.header('Accept-Ranges', 'bytes')
+  c.header('Content-Type', VIDEO_MIME_TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream')
+
+  const streamFile = (start: number, end: number) =>
+    Readable.toWeb(createReadStream(filePath, { start, end })) as ReadableStream
+
+  if (size === 0) {
+    c.header('Content-Length', '0')
+    return c.body(null, 200)
+  }
+
+  const invalidRange = () => {
+    c.header('Content-Range', `bytes */${size}`)
+    return c.body(null, 416)
+  }
+
+  const range = c.req.header('range')
+  if (!range) {
+    c.header('Content-Length', String(size))
+    return c.body(streamFile(0, size - 1), 200)
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim())
+  if (!match || (match[1] === '' && match[2] === '')) return invalidRange()
+
+  let start: number
+  let end: number
+  if (match[1] === '') {
+    const suffix = Number(match[2])
+    if (suffix <= 0) return invalidRange()
+    start = Math.max(0, size - suffix)
+    end = size - 1
+  } else {
+    start = Number(match[1])
+    end = match[2] === '' ? size - 1 : Math.min(Number(match[2]), size - 1)
+  }
+  if (!Number.isSafeInteger(start) || start >= size || start > end) return invalidRange()
+
+  c.header('Content-Range', `bytes ${start}-${end}/${size}`)
+  c.header('Content-Length', String(end - start + 1))
+  return c.body(streamFile(start, end), 206)
 })
 
 app.post('/stop', async (c) => {
   processQueue.cancel()
-  await processQueue.onIdle()
+  concatenationQueue.cancel()
+  await Promise.all([processQueue.onIdle(), concatenationQueue.onIdle()])
 
   return c.text('ok');
 })
@@ -124,20 +275,28 @@ app.post('/settings', async (c) => {
   return c.json(settings)
 })
 
-function buildStatus() {
+async function buildStatus() {
   return {
     buildCommit: BUILD_COMMIT,
     buildDate: BUILD_DATE,
     queueSize: processQueue.size,
     parallelJobs: processQueue.concurrency,
     activeWorkers: processQueue.workerCount,
-    convertibleFilesCount: convertibleFilesMonitor.files.size,
+    convertibleFilesCount: mediaIndex.convertibleCount(),
+    folders: await mediaIndex.summary(),
     settings: getSettings(),
     activeJobs: processQueue.activeItems.map((a) => ({
       file: path.basename(a.item),
       startedAt: a.startedAt.toString(),
     })),
     memory: readMemory(),
+    progress: processQueue.progress,
+    concatenationQueueSize: concatenationQueue.size,
+    activeConcatenations: concatenationQueue.activeItems.map((a) => ({
+      folder: path.basename(a.item.folder) || a.item.folder,
+      output: a.item.output,
+      startedAt: a.startedAt.toString(),
+    })),
   }
 }
 

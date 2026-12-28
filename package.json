@@ -1,8 +1,8 @@
 {
-  "name": "video-timestamp-encoder",
+  "name": "home-videos-processor",
   "type": "module",
   "scripts": {
-    "dev": "MEDIA_DIR=testdata node --watch src/index.ts",
+    "dev": "MEDIA_DIR=testdata node --watch src/index.ts --watch src/index.html",
     "dev:docker": "./start-docker.sh",
     "start": "node src/index.ts"
   },

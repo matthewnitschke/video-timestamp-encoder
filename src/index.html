@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Video queue</title>
+  <title>Home Videos Processor</title>
   <style>
     body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2rem; max-width: 48rem; }
     pre { white-space: pre-wrap; margin: 0; }
@@ -47,68 +47,169 @@
     .job .elapsed { color: #333; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
     .empty { color: #888; font-style: italic; }
+    .error { color: #b00020; }
+
+    .tabs { display: flex; gap: 0; border-bottom: 2px solid #ddd; margin: 1rem 0 0; }
+    .tab-btn {
+      font: inherit; padding: 0.5rem 1rem; background: none; border: none;
+      border-bottom: 2px solid transparent; margin-bottom: -2px;
+      color: #555; cursor: pointer;
+    }
+    .tab-btn:hover { color: #222; }
+    .tab-btn.active { color: #000; border-bottom-color: #4a90d9; font-weight: 600; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .trim-layout { display: flex; gap: 1.5rem; align-items: flex-start; }
+    .trim-layout > * { min-width: 0; }
+    #trim-files-list { flex: 0 1 22rem; margin: 0.5rem 0; padding-left: 1.5rem; overflow-wrap: anywhere; }
+    #trim-files-list a.active { font-weight: 600; }
+    #trim-files-list a.deleted { text-decoration: line-through; color: #888; }
+    .trim-preview { flex: 1; }
+    .trim-preview video { display: block; width: 100%; max-height: 70vh; background: #000; }
+    #trim-delete { margin-top: 0.75rem; }
+    #trim-delete.marked { color: #b00020; border-color: #b00020; }
   </style>
 </head>
 <body>
-  <h1>Video queue</h1>
+  <h1>Home Videos Processor</h1>
   <p id="build-info" class="muted"></p>
 
   <div class="summary" id="summary">
-    <span class="label">Queue:</span> <span id="sum-queue">—</span>
     <span id="mem-row" class="mem-row">
       <span class="label">Container:</span> <span id="sum-rss">—</span>
       <span class="label">System:</span> <span id="sum-mem">—</span>
     </span>
   </div>
 
-  <div class="controls">
-    <select id="folder-select" disabled>
-      <option value="">All files</option>
-    </select>
-    <button id="process" disabled>Process</button>
-    <button id="stop" disabled>Stop</button>
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" role="tab" aria-selected="true" data-tab="convert">Convert</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="trim">Trim</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="concatenate">Concatenate</button>
+  </nav>
+
+  <div class="tab-panel active" id="tab-convert" role="tabpanel">
+    <div class="summary">
+      <span class="label">Queue:</span> <span id="sum-queue">—</span>
+    </div>
+
+    <div class="controls">
+      <select id="folder-select" disabled></select>
+      <button id="process" disabled>Process</button>
+      <button id="stop" disabled>Stop</button>
+    </div>
+
+    <section class="jobs" id="jobs-section" aria-live="polite">
+      <h2 id="jobs-heading">Active jobs</h2>
+      <div id="jobs-list">
+        <p class="empty">No jobs running.</p>
+      </div>
+    </section>
+
+    <fieldset>
+      <legend>Settings</legend>
+      <p class="muted">Changes apply to future jobs. Jobs already running keep their current settings.</p>
+      <form id="settings-form">
+        <label>Parallel jobs
+          <input id="setting-parallelJobs" name="parallelJobs" type="number" min="1" step="1">
+          <small>Number of conversion/overlay jobs to run at once. Increasing can improve throughput, but uses more CPU and RAM; keep <code>parallelJobs × threads</code> near physical core count. 4K encodes can use over 1 GiB each. Scaling up takes effect immediately.</small>
+        </label>
+        <div class="row">
+          <button type="submit">Save settings</button>
+          <span id="settings-status" class="muted"></span>
+        </div>
+      </form>
+    </fieldset>
   </div>
 
-  <section class="jobs" id="jobs-section" aria-live="polite">
-    <h2 id="jobs-heading">Active jobs</h2>
-    <div id="jobs-list">
-      <p class="empty">No jobs running.</p>
+  <div class="tab-panel" id="tab-trim" role="tabpanel">
+    <div class="controls">
+      <select id="trim-month-select" disabled>
+        <option value="">Select a month</option>
+      </select>
     </div>
-  </section>
 
-  <fieldset>
-    <legend>Settings</legend>
-    <p class="muted">Changes apply to future jobs. Jobs already running keep their current settings.</p>
-    <form id="settings-form">
-      <label>Parallel jobs
-        <input id="setting-parallelJobs" name="parallelJobs" type="number" min="1" step="1">
-        <small>Number of conversion/overlay jobs to run at once. Increasing can improve throughput, but uses more CPU and RAM; keep <code>parallelJobs × threads</code> near physical core count. 4K encodes can use over 1 GiB each. Scaling up takes effect immediately.</small>
-      </label>
-      <div class="row">
-        <button type="submit">Save settings</button>
-        <span id="settings-status" class="muted"></span>
+    <p id="trim-status" class="muted">Select a month to see its video files.</p>
+
+    <div class="trim-layout">
+      <ul id="trim-files-list"></ul>
+      <div class="trim-preview">
+        <video id="trim-video" controls preload="none" hidden></video>
+        <button id="trim-delete" aria-pressed="false" hidden>Delete</button>
       </div>
-    </form>
-  </fieldset>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="tab-concatenate" role="tabpanel">
+    <p class="muted">Merges the <code>.mp4</code> clips directly inside the selected folder into the output file, sorted by filename, with chapters named after each clip.</p>
+
+    <div class="controls">
+      <select id="concat-folder-select" disabled></select>
+      <input id="concat-output" type="text" value="merged.mkv" spellcheck="false" aria-label="Output file name">
+      <button id="concatenate" disabled>Concatenate</button>
+    </div>
+
+    <p id="concat-status" class="muted"></p>
+
+    <section class="jobs" id="concat-jobs-section" aria-live="polite">
+      <h2 id="concat-jobs-heading">Active concatenation</h2>
+      <div id="concat-jobs-list">
+        <p class="empty">No concatenation running.</p>
+      </div>
+    </section>
+  </div>
 
   <script>
     const buildInfo = document.getElementById('build-info')
     const processButton = document.getElementById('process')
     const stopButton = document.getElementById('stop')
     const folderSelect = document.getElementById('folder-select')
+    const trimMonthSelect = document.getElementById('trim-month-select')
+    const trimFilesList = document.getElementById('trim-files-list')
+    const trimStatus = document.getElementById('trim-status')
+    const trimVideo = document.getElementById('trim-video')
+    const trimDeleteButton = document.getElementById('trim-delete')
+    const concatenateButton = document.getElementById('concatenate')
+    const concatFolderSelect = document.getElementById('concat-folder-select')
+    const concatOutput = document.getElementById('concat-output')
+    const concatStatus = document.getElementById('concat-status')
+    const concatJobsList = document.getElementById('concat-jobs-list')
+    const concatJobsHeading = document.getElementById('concat-jobs-heading')
     const settingsForm = document.getElementById('settings-form')
     const settingsStatus = document.getElementById('settings-status')
     const jobsList = document.getElementById('jobs-list')
     const jobsHeading = document.getElementById('jobs-heading')
     const source = new EventSource('/')
     let stopPending = false
+    let concatenatePending = false
     let settingsDirty = false
-    let foldersData = { folders: [], counts: {}, rootCount: 0 }
+    let foldersData = { revision: null, folders: [], counts: {}, concatCounts: {}, videoCounts: {}, trimFiles: {}, rootCount: 0 }
+    let foldersRevision = null
+    let trimState = { version: 1, files: {} }
+    let trimStateMonth = ''
+    let trimSelectedFile = null
+    let trimPending = false
+
+    // Tab switching
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tabId = btn.dataset.tab
+        document.querySelectorAll('.tab-btn').forEach((b) => {
+          b.classList.toggle('active', b === btn)
+          b.setAttribute('aria-selected', b === btn ? 'true' : 'false')
+        })
+        document.querySelectorAll('.tab-panel').forEach((panel) => {
+          panel.classList.toggle('active', panel.id === 'tab-' + tabId)
+        })
+      })
+    })
 
     // Client-side tick so elapsed times update every second without waiting
     // for SSE refreshes.
     let lastStatus = null
-    const tickHandle = setInterval(renderJobs, 1000)
+    const tickHandle = setInterval(() => {
+      renderJobs()
+      renderConcatJobs()
+    }, 1000)
 
     const settingFields = ['parallelJobs']
 
@@ -190,10 +291,29 @@
     function renderJobs() {
       const update = lastStatus
       const jobs = update?.activeJobs ?? []
+      const progress = update?.progress ?? 0
+      const isProcessing = jobs.length > 0 || (update?.queueSize ?? 0) > 0
 
-      jobsHeading.textContent = jobs.length === 1
-        ? '1 active job'
-        : `Active jobs (${jobs.length})`
+      if (isProcessing) {
+        jobsHeading.textContent = `Active jobs (${progress}% done)`
+      } else if (jobs.length === 0) {
+        jobsHeading.textContent = 'Active jobs'
+      } else {
+        jobsHeading.textContent = jobs.length === 1
+          ? '1 active job'
+          : `Active jobs (${jobs.length})`
+      }
+
+      // Update browser tab title with progress
+      const isConcatenating = (update?.activeConcatenations?.length ?? 0) > 0 ||
+        (update?.concatenationQueueSize ?? 0) > 0
+      if (isConcatenating && !isProcessing) {
+        document.title = 'Concatenating… - Home Videos Processor'
+      } else if (isProcessing) {
+        document.title = `${progress}% - Home Videos Processor`
+      } else {
+        document.title = 'Home Videos Processor'
+      }
 
       if (jobs.length === 0) {
         jobsList.innerHTML = '<p class="empty">No jobs running.</p>'
@@ -238,30 +358,242 @@
       stopButton.textContent = stopPending ? 'Stopping…' : 'Stop'
     }
 
-    async function fetchFolders() {
+    function renderConcatControls(update) {
+      const isConcatenating = (update.activeConcatenations?.length ?? 0) > 0 ||
+        (update.concatenationQueueSize ?? 0) > 0 || concatenatePending
+      
+      const selectedFolder = concatFolderSelect.value
+      const pending = selectedFolder ? (foldersData.concatCounts?.[selectedFolder] ?? 0) : 0
+      
+      if (isConcatenating) {
+        concatenateButton.disabled = true
+        concatenateButton.textContent = 'Concatenating…'
+      } else if (pending === 0) {
+        concatenateButton.disabled = true
+        concatenateButton.textContent = 'Concatenate (0)'
+      } else {
+        concatenateButton.disabled = false
+        concatenateButton.textContent = `Concatenate (${pending})`
+      }
+      
+      concatOutput.disabled = isConcatenating
+
+      const jobs = update.activeConcatenations ?? []
+      if (jobs.length === 0) {
+        concatJobsHeading.textContent = 'Active concatenation'
+        concatJobsList.innerHTML = '<p class="empty">No concatenation running.</p>'
+        return
+      }
+
+      concatJobsHeading.textContent = `Active concatenation (${jobs.length})`
+      concatJobsList.innerHTML = jobs.map((job) => `
+        <div class="job">
+          <div class="file">${escapeHtml(job.folder)} → ${escapeHtml(job.output)}</div>
+          <div class="elapsed">${formatElapsed(job.startedAt)}</div>
+        </div>
+      `).join('')
+    }
+
+    function renderConcatJobs() {
+      if (lastStatus) renderConcatControls(lastStatus)
+    }
+
+    function setFolderValue(folder) {
+      folderSelect.value = folder
+      concatFolderSelect.value = folder
+      trimMonthSelect.value = folder
+    }
+
+    function trimMediaUrl(month, file) {
+      return `/trim-media?${new URLSearchParams({ month, file })}`
+    }
+
+    function trimIsDeleted(file) {
+      return Boolean(trimState.files?.[file]?.deleted)
+    }
+
+    function updateTrimDeleteButton() {
+      const visible = Boolean(trimSelectedFile && trimMonthSelect.value)
+      trimDeleteButton.hidden = !visible
+      if (!visible) return
+      const deleted = trimIsDeleted(trimSelectedFile)
+      trimDeleteButton.classList.toggle('marked', deleted)
+      trimDeleteButton.setAttribute('aria-pressed', String(deleted))
+      trimDeleteButton.disabled = trimPending || trimStateMonth !== trimMonthSelect.value
+    }
+
+    function clearTrimPreview() {
+      trimVideo.pause()
+      trimVideo.removeAttribute('src')
+      trimVideo.load()
+      trimVideo.hidden = true
+      trimSelectedFile = null
+      trimFilesList.querySelectorAll('a.active').forEach(a => a.classList.remove('active'))
+      updateTrimDeleteButton()
+    }
+
+    async function loadTrimState(month) {
+      if (!month) {
+        trimState = { version: 1, files: {} }
+        trimStateMonth = ''
+        renderTrimFiles()
+        return
+      }
       try {
-        const response = await fetch('/folders')
-        if (!response.ok) return
-        foldersData = await response.json()
-        const previous = folderSelect.value
-        folderSelect.innerHTML = '<option value="">All files (' + foldersData.rootCount + ')</option>' +
-          foldersData.folders.map(f =>
-            `<option value="${escapeHtml(f)}">${escapeHtml(f)} (${foldersData.counts[f] ?? 0})</option>`
-          ).join('')
-        // Restore previous selection if it still exists
-        if (previous && foldersData.folders.includes(previous)) {
-          folderSelect.value = previous
-        }
-        folderSelect.disabled = foldersData.folders.length === 0
-        if (lastStatus) renderControls(lastStatus)
+        const response = await fetch(`/trim-state?${new URLSearchParams({ month })}`)
+        if (!response.ok) throw new Error('Load failed')
+        const state = await response.json()
+        if (trimMonthSelect.value !== month) return
+        trimState = state
+        trimStateMonth = month
+        renderTrimFiles()
       } catch {
-        // ignore
+        if (trimMonthSelect.value === month) {
+          trimStatus.textContent = 'Could not load deletion marks'
+          trimStatus.className = 'error'
+        }
+      }
+      updateTrimDeleteButton()
+    }
+
+    function syncTrimState() {
+      const month = trimMonthSelect.value
+      if (month !== trimStateMonth) loadTrimState(month)
+    }
+
+    function renderTrimFiles(clear = false) {
+      const month = trimMonthSelect.value
+      if (!month) {
+        trimFilesList.innerHTML = ''
+        clearTrimPreview()
+        trimStatus.textContent = 'Select a month to see its video files.'
+        trimStatus.className = 'muted'
+        return
+      }
+
+      if (clear) clearTrimPreview()
+      const files = foldersData.trimFiles?.[month] ?? []
+      const markedCount = files.filter(trimIsDeleted).length
+      trimStatus.textContent = `${files.length} video ${files.length === 1 ? 'file' : 'files'}` +
+        (markedCount ? ` · ${markedCount} deleted` : '')
+      trimStatus.className = 'muted'
+      trimFilesList.innerHTML = files.map(file => {
+        const url = trimMediaUrl(month, file)
+        const classes = [
+          trimSelectedFile === file ? 'active' : '',
+          trimIsDeleted(file) ? 'deleted' : '',
+        ].filter(Boolean).join(' ')
+        return `<li><a href="${escapeHtml(url)}" data-file="${escapeHtml(file)}"${classes ? ` class="${classes}"` : ''}>${escapeHtml(file)}</a></li>`
+      }).join('')
+      if (trimSelectedFile && !files.includes(trimSelectedFile)) clearTrimPreview()
+      updateTrimDeleteButton()
+    }
+
+    function selectTrimFile(file) {
+      const link = Array.from(trimFilesList.querySelectorAll('a'))
+        .find(a => a.dataset.file === file)
+      if (!link) return
+      trimSelectedFile = file
+      trimFilesList.querySelectorAll('a.active').forEach(a => a.classList.remove('active'))
+      link.classList.add('active')
+      link.scrollIntoView({ block: 'nearest' })
+      trimVideo.hidden = false
+      trimVideo.src = link.href
+      trimVideo.load()
+      trimVideo.play().catch(() => {})
+      updateTrimDeleteButton()
+    }
+
+    function moveTrimSelection(delta) {
+      const month = trimMonthSelect.value
+      if (!month) return
+      const files = foldersData.trimFiles?.[month] ?? []
+      if (files.length === 0) return
+      const index = files.indexOf(trimSelectedFile)
+      const next = index === -1
+        ? (delta > 0 ? 0 : files.length - 1)
+        : Math.max(0, Math.min(files.length - 1, index + delta))
+      selectTrimFile(files[next])
+    }
+
+    function toggleTrimPlayback() {
+      if (trimVideo.hidden || !trimSelectedFile) return
+      if (trimVideo.paused) trimVideo.play().catch(() => {})
+      else trimVideo.pause()
+    }
+
+    function seekTrimPlayback(delta) {
+      if (trimVideo.hidden || !trimSelectedFile) return
+      const duration = trimVideo.duration
+      if (!Number.isFinite(duration)) return
+      trimVideo.currentTime = Math.max(0, Math.min(duration, trimVideo.currentTime + delta))
+    }
+
+    async function toggleTrimDeletion() {
+      const month = trimMonthSelect.value
+      const file = trimSelectedFile
+      if (!month || !file || trimPending || trimStateMonth !== month) return
+      trimPending = true
+      updateTrimDeleteButton()
+      try {
+        const response = await fetch(`/trim-state?${new URLSearchParams({ month })}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ file, deleted: !trimIsDeleted(file) }),
+        })
+        if (!response.ok) throw new Error('Save failed')
+        trimState = await response.json()
+        trimStateMonth = month
+        renderTrimFiles()
+      } catch {
+        trimStatus.textContent = 'Could not save deletion mark'
+        trimStatus.className = 'error'
+      } finally {
+        trimPending = false
+        updateTrimDeleteButton()
       }
     }
 
-    fetchFolders()
-    // Refresh folder list periodically
-    setInterval(fetchFolders, 5000)
+    function applyFolders(data) {
+      if (!data || data.revision === foldersRevision) return
+      foldersRevision = data.revision
+      foldersData = data
+      const previous = folderSelect.value || concatFolderSelect.value || trimMonthSelect.value
+      const previousTrim = trimMonthSelect.value
+      
+      // Populate convert folder select
+      const convertOptions = foldersData.folders.map(f =>
+        `<option value="${escapeHtml(f)}">${escapeHtml(f)} (${foldersData.counts[f] ?? 0})</option>`
+      ).join('')
+      folderSelect.innerHTML = convertOptions
+      folderSelect.disabled = foldersData.folders.length === 0
+      
+      // Populate concat folder select with burned file counts
+      const concatOptions = foldersData.folders.map(f =>
+        `<option value="${escapeHtml(f)}">${escapeHtml(f)} (${foldersData.concatCounts[f] ?? 0})</option>`
+      ).join('')
+      concatFolderSelect.innerHTML = concatOptions
+      concatFolderSelect.disabled = foldersData.folders.length === 0
+
+      // Populate trim month select with video file counts
+      const trimOptions = '<option value="">Select a month</option>' +
+        foldersData.folders.map(f =>
+          `<option value="${escapeHtml(f)}">${escapeHtml(f)} (${foldersData.videoCounts?.[f] ?? 0})</option>`
+        ).join('')
+      trimMonthSelect.innerHTML = trimOptions
+      trimMonthSelect.disabled = foldersData.folders.length === 0
+      
+      // Restore previous selection if it still exists, otherwise use first folder
+      const newValue = previous && foldersData.folders.includes(previous) ? previous : (foldersData.folders[0] || '')
+      setFolderValue(newValue)
+      trimMonthSelect.value = previousTrim && foldersData.folders.includes(previousTrim) ? previousTrim : ''
+      if (lastStatus) {
+        renderControls(lastStatus)
+        renderConcatControls(lastStatus)
+      }
+      renderTrimFiles()
+      syncTrimState()
+    }
 
     source.addEventListener('status', (event) => {
       lastStatus = JSON.parse(event.data)
@@ -271,9 +603,11 @@
         ' · Compiled ' + formatBuildDate(lastStatus.buildDate)
       buildInfo.title = 'commit ' + (lastStatus.buildCommit ?? 'unknown') + ' at ' + (lastStatus.buildDate ?? 'unknown')
 
+      applyFolders(lastStatus.folders)
       renderSummary(lastStatus)
       renderJobs()
       renderControls(lastStatus)
+      renderConcatControls(lastStatus)
 
       if (!settingsDirty && lastStatus.settings) {
         setSettingsForm(lastStatus.settings)
@@ -286,6 +620,8 @@
       document.getElementById('mem-row').style.display = 'none'
       jobsHeading.textContent = 'Active jobs'
       jobsList.innerHTML = '<p class="empty">Connection lost. Reconnecting…</p>'
+      concatJobsHeading.textContent = 'Active concatenation'
+      concatJobsList.innerHTML = '<p class="empty">Connection lost. Reconnecting…</p>'
     }
 
     processButton.addEventListener('click', () => {
@@ -295,7 +631,103 @@
     })
 
     folderSelect.addEventListener('change', () => {
+      setFolderValue(folderSelect.value)
       if (lastStatus) renderControls(lastStatus)
+      renderTrimFiles(true)
+    })
+
+    concatFolderSelect.addEventListener('change', () => {
+      setFolderValue(concatFolderSelect.value)
+      if (lastStatus) renderControls(lastStatus)
+      renderTrimFiles(true)
+    })
+
+    trimMonthSelect.addEventListener('change', () => {
+      if (trimMonthSelect.value) {
+        folderSelect.value = trimMonthSelect.value
+        concatFolderSelect.value = trimMonthSelect.value
+        if (lastStatus) {
+          renderControls(lastStatus)
+          renderConcatControls(lastStatus)
+        }
+      }
+      renderTrimFiles(true)
+      syncTrimState()
+    })
+
+    trimFilesList.addEventListener('click', (event) => {
+      const link = event.target.closest('a')
+      if (!link) return
+      event.preventDefault()
+      selectTrimFile(link.dataset.file)
+    })
+
+    trimDeleteButton.addEventListener('click', () => {
+      void toggleTrimDeletion()
+    })
+
+    document.addEventListener('keydown', (event) => {
+      const trimPanel = document.getElementById('tab-trim')
+      if (!trimPanel.classList.contains('active')) return
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
+      if (event.target instanceof Element &&
+          event.target.closest('input, textarea, select, [contenteditable]')) return
+
+      switch (event.key) {
+        case 'ArrowDown':
+          event.preventDefault()
+          moveTrimSelection(1)
+          break
+        case 'ArrowUp':
+          event.preventDefault()
+          moveTrimSelection(-1)
+          break
+        case 'ArrowRight':
+          event.preventDefault()
+          seekTrimPlayback(5)
+          break
+        case 'ArrowLeft':
+          event.preventDefault()
+          seekTrimPlayback(-5)
+          break
+        case ' ':
+          event.preventDefault()
+          toggleTrimPlayback()
+          break
+        case 'd':
+        case 'D':
+          event.preventDefault()
+          void toggleTrimDeletion()
+          break
+      }
+    })
+
+    concatenateButton.addEventListener('click', async () => {
+      if (concatenatePending) return
+      concatenatePending = true
+      concatStatus.textContent = 'Starting…'
+      concatStatus.className = 'muted'
+      renderConcatControls(lastStatus ?? {})
+
+      const params = new URLSearchParams({ output: concatOutput.value.trim() || 'merged.mkv' })
+      if (concatFolderSelect.value) params.set('folder', concatFolderSelect.value)
+      try {
+        const response = await fetch(`/concatenate?${params}`, { method: 'post' })
+        const body = await response.json().catch(() => ({}))
+        if (!response.ok || body.ok === false) {
+          concatStatus.textContent = body.message || 'Concatenation failed'
+          concatStatus.className = 'error'
+        } else {
+          concatStatus.textContent = ''
+          concatStatus.className = 'muted'
+        }
+      } catch {
+        concatStatus.textContent = 'Request failed'
+        concatStatus.className = 'error'
+      } finally {
+        concatenatePending = false
+        renderConcatControls(lastStatus ?? {})
+      }
     })
 
     stopButton.addEventListener('click', () => {

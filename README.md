@@ -1,4 +1,4 @@
-# video-timestamp-encoder
+# Home Videos Processor
 
 A webservice for encoding dates onto the top lefthand corner of videos. Intended to stamp home videos with their dates they were recorded
 

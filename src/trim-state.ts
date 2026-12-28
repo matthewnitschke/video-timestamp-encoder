@@ -1,0 +1,85 @@
+import { readFile, rename, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+
+/** Per-folder JSON state. Keys are file paths relative to the folder (as used by /trim-files). */
+export type TrimFileState = {
+  deleted?: boolean
+  // Future per-file data (e.g. trim points) lives alongside `deleted`.
+}
+
+export type TrimState = {
+  version: number
+  files: Record<string, TrimFileState>
+}
+
+export const TRIM_STATE_FILENAME = '.trim-state.json'
+
+function statePath(folderDir: string): string {
+  return path.join(folderDir, TRIM_STATE_FILENAME)
+}
+
+function emptyState(): TrimState {
+  return { version: 1, files: {} }
+}
+
+function parseState(raw: string): TrimState {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return emptyState()
+    const rawFiles = (parsed as { files?: unknown }).files
+    const files: Record<string, TrimFileState> = {}
+    if (rawFiles && typeof rawFiles === 'object' && !Array.isArray(rawFiles)) {
+      for (const [file, value] of Object.entries(rawFiles)) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          files[file] = { ...(value as Record<string, unknown>), deleted: (value as { deleted?: unknown }).deleted === true }
+        }
+      }
+    }
+    return { version: 1, files }
+  } catch {
+    return emptyState()
+  }
+}
+
+// Serialize writes per folder so concurrent marks never overwrite each other.
+const writeChains = new Map<string, Promise<unknown>>()
+
+function withFolderLock<T>(folderDir: string, fn: () => Promise<T>): Promise<T> {
+  const previous = writeChains.get(folderDir) ?? Promise.resolve()
+  const next = previous.then(fn, fn)
+  writeChains.set(folderDir, next.finally(() => {
+    if (writeChains.get(folderDir) === next) writeChains.delete(folderDir)
+  }))
+  return next
+}
+
+export async function readTrimState(folderDir: string): Promise<TrimState> {
+  try {
+    return parseState(await readFile(statePath(folderDir), 'utf8'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyState()
+    throw error
+  }
+}
+
+export async function updateTrimFile(
+  folderDir: string,
+  file: string,
+  patch: TrimFileState,
+): Promise<TrimState> {
+  return withFolderLock(folderDir, async () => {
+    const state = await readTrimState(folderDir)
+    const next: TrimFileState = { ...state.files[file], ...patch }
+    if (next.deleted || Object.keys(next).some((key) => key !== 'deleted')) {
+      state.files[file] = next
+    } else {
+      delete state.files[file]
+    }
+
+    const target = statePath(folderDir)
+    const temp = `${target}.${process.pid}.${Date.now()}.tmp`
+    await writeFile(temp, JSON.stringify(state, null, 2) + '\n', 'utf8')
+    await rename(temp, target)
+    return state
+  })
+}

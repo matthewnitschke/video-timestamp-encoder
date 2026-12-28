@@ -30,6 +30,8 @@ export class ProcessQueue<T> {
   private stopped = false
   private workers = 0
   private targetConcurrency: number
+  private totalAdded = 0
+  private completed = 0
 
   readonly errors: unknown[] = []
 
@@ -88,6 +90,12 @@ export class ProcessQueue<T> {
     return this.workers
   }
 
+  /** Progress percentage (0-100) based on completed items vs total added. Returns 0 when idle. */
+  get progress(): number {
+    if (this.totalAdded === 0) return 0
+    return Math.round((this.completed / this.totalAdded) * 100)
+  }
+
   /**
    * Changes the desired worker count. Scaling up spawns workers immediately;
    * scaling down lets in-flight jobs finish and retires excess workers when
@@ -139,6 +147,7 @@ export class ProcessQueue<T> {
       promises.push(completed)
     }
 
+    this.totalAdded += items.length
     this.wakeWorkers()
 
     // Fire-and-forget callers don't have to catch this aggregate, but callers
@@ -221,6 +230,7 @@ export class ProcessQueue<T> {
           if (!isAbortError(error)) this.errors.push(error)
           entry.reject(error)
         } finally {
+          this.completed++
           const index = this.active.indexOf(active)
           if (index !== -1) this.active.splice(index, 1)
         }
@@ -254,6 +264,8 @@ export class ProcessQueue<T> {
 
   private flushIdleWaiters(): void {
     if (this.active.length === 0 && this.queue.length === 0) {
+      this.totalAdded = 0
+      this.completed = 0
       const waiters = this.idleWaiters.splice(0)
       for (const resolve of waiters) resolve()
     }
