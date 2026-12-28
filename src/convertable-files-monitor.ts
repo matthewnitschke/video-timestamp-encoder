@@ -80,8 +80,8 @@ export class ConvertibleFilesMonitor {
       const absolute = path.resolve(this.dir, relative);
 
       if (entry.isDirectory()) {
-        // Track direct subfolders of the media dir
-        if (entry.parentPath === resolvedDir) {
+        // Track direct subfolders of the media dir (skip hidden folders starting with .)
+        if (entry.parentPath === resolvedDir && !entry.name.startsWith('.')) {
           folderSet.add(entry.name);
         }
         continue;
