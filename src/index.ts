@@ -74,9 +74,34 @@ app.get('/', (c) => {
 })
 
 app.post('/process', async (c) => {
-  processQueue.add(...convertibleFilesMonitor.files)
+  const folder = c.req.query('folder') || undefined
+  const files = convertibleFilesMonitor.filesInFolder(folder)
+  processQueue.add(...files)
 
   return c.text('ok');
+})
+
+app.get('/folders', (c) => {
+  const allFiles = convertibleFilesMonitor.files
+  const folderCounts = new Map<string, number>()
+  let rootCount = 0
+
+  for (const file of allFiles) {
+    const relative = path.relative(convertibleFilesMonitor.dir, file)
+    const parts = relative.split(path.sep)
+    if (parts.length === 1) {
+      rootCount++
+    } else {
+      const folder = parts[0]
+      folderCounts.set(folder, (folderCounts.get(folder) ?? 0) + 1)
+    }
+  }
+
+  return c.json({
+    folders: convertibleFilesMonitor.folders,
+    counts: Object.fromEntries(folderCounts),
+    rootCount,
+  })
 })
 
 app.post('/stop', async (c) => {

@@ -7,8 +7,9 @@ const ANALYZE_DEBOUNCE_MS = 1500
 
 export class ConvertibleFilesMonitor {
   files: Set<string> = new Set()
+  folders: string[] = []
 
-  private dir: string
+  readonly dir: string
   private analyzeTimer: NodeJS.Timeout | undefined
   private analyzing = false
   private analyzeQueued = false
@@ -17,6 +18,23 @@ export class ConvertibleFilesMonitor {
     this.dir = dir
     fs.watch(this.dir, { recursive: true }, () => this.scheduleAnalyze())
     void this.analyze()
+  }
+
+  /**
+   * Returns the set of convertible files inside the given subfolder
+   * (relative to the monitored media dir). An empty/undefined folder
+   * returns all files.
+   */
+  filesInFolder(folder?: string): Set<string> {
+    if (!folder) return this.files
+    const prefix = path.resolve(this.dir, folder) + path.sep
+    const result = new Set<string>()
+    for (const file of this.files) {
+      if (file.startsWith(prefix) || file === path.resolve(this.dir, folder)) {
+        result.add(file)
+      }
+    }
+    return result
   }
 
   private scheduleAnalyze(): void {
@@ -35,7 +53,9 @@ export class ConvertibleFilesMonitor {
 
     this.analyzing = true
     try {
-      this.files = await this.getConvertibleFiles()
+      const { files, folders } = await this.scan()
+      this.files = files
+      this.folders = folders
     } finally {
       this.analyzing = false
       if (this.analyzeQueued) {
@@ -45,32 +65,43 @@ export class ConvertibleFilesMonitor {
     }
   }
 
-  private async getConvertibleFiles(): Promise<Set<string>> {
+  private async scan(): Promise<{ files: Set<string>; folders: string[] }> {
+    const resolvedDir = path.resolve(this.dir)
     const entries = await readdir(
-      path.resolve(this.dir), 
+      resolvedDir,
       { withFileTypes: true, recursive: true },
     );
 
-    let files: Set<string> = new Set();
+    const files: Set<string> = new Set();
+    const folderSet: Set<string> = new Set();
 
     for (let entry of entries) {
-      if (!entry.isFile()) continue;
+      const relative = path.join(entry.parentPath, entry.name);
+      const absolute = path.resolve(this.dir, relative);
 
-      const file = path.resolve(this.dir, path.join(entry.parentPath, entry.name));
+      if (entry.isDirectory()) {
+        // Track direct subfolders of the media dir
+        if (entry.parentPath === resolvedDir) {
+          folderSet.add(entry.name);
+        }
+        continue;
+      }
+
+      if (!entry.isFile()) continue;
 
       // dont add in-progress conversions to the queue
       if (
-        file.includes('.in_progress.') || 
-        file.includes('.overlaid.') || 
-        file.includes('.partial.')
+        absolute.includes('.in_progress.') ||
+        absolute.includes('.overlaid.') ||
+        absolute.includes('.partial.')
       ) continue;
 
-      if (await hasBurnedOverlay(file)) continue;
+      if (await hasBurnedOverlay(absolute)) continue;
 
-      files.add(file);
+      files.add(absolute);
     }
 
-    return files;
+    return { files, folders: Array.from(folderSet).sort() };
   }
 
 }
