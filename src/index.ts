@@ -304,6 +304,11 @@ async function buildStatus() {
   const summary = await mediaIndex.summary()
   const convertibleFilesCount =
     summary.rootCount + Object.values(summary.counts).reduce((total, n) => total + n, 0)
+  const busy = new Set(processQueue.activeItems.map((a) => a.item.filePath))
+  const queued = new Set(processQueue.queuedItems.map((job) => job.filePath))
+  const pendingJobs = summary.convertJobs
+    .filter((job) => !busy.has(job.filePath))
+    .map((job) => ({ ...job, queued: queued.has(job.filePath) }))
 
   return {
     buildCommit: BUILD_COMMIT,
@@ -319,6 +324,7 @@ async function buildStatus() {
       action: describeConvertJob(a.item),
       startedAt: a.startedAt.toString(),
     })),
+    pendingJobs,
     memory: readMemory(),
     progress: processQueue.progress,
     concatenationQueueSize: concatenationQueue.size,

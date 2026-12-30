@@ -110,7 +110,10 @@
       color: #333;
       flex: none;
     }
-    #jobs-list, #concat-jobs-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+    #jobs-list, #concat-jobs-list, #pending-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+    #jobs-list, #pending-list { flex: 1; }
+    #concat-jobs-list { flex: 1; }
+    .jobs-subheading { margin-top: 0.75rem !important; }
     .job {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
@@ -149,8 +152,10 @@
 
     /* Trim tab: controls/status fixed, file list and video preview split remaining space */
     #tab-trim > .controls { margin-bottom: 0.5rem; }
-    .trim-toolbar { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem; flex: none; }
+    .trim-toolbar { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.25rem; flex: none; }
     .trim-toolbar #trim-status { margin: 0; flex: 1; min-width: 0; }
+    .trim-total { flex: none; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .trim-total strong { font-weight: 600; }
     .trim-note { margin: 0 0 0.5rem; flex: none; font-size: 12px; }
     .trim-layout {
       flex: 1;
@@ -275,6 +280,10 @@
       <div id="jobs-list">
         <p class="empty">No jobs running.</p>
       </div>
+      <h2 id="pending-heading" class="jobs-subheading">Files to process</h2>
+      <div id="pending-list">
+        <p class="empty">No files to process.</p>
+      </div>
     </section>
 
     <fieldset>
@@ -296,6 +305,7 @@
   <div class="tab-panel active" id="tab-trim" role="tabpanel">
     <div class="trim-toolbar">
       <p id="trim-status" class="muted">Select a month to see its video files.</p>
+      <span id="trim-total" class="trim-total muted" title="Combined length of all clips in this folder after applying pending delete and trim marks (and after Convert runs them)."><strong>Total:</strong> —</span>
     </div>
     <p class="muted trim-note">Marks are saved automatically and applied by the <strong>Convert</strong> pass (trim, date stamp, and MP4 conversion in one step; files marked for deletion are removed). Clear marks here, then switch to Convert and press Process.</p>
 
@@ -348,6 +358,7 @@
     const folderSelect = document.getElementById('folder-select')
     const trimFilesList = document.getElementById('trim-files-list')
     const trimStatus = document.getElementById('trim-status')
+    const trimTotal = document.getElementById('trim-total')
     const trimVideo = document.getElementById('trim-video')
     const trimTimeline = document.getElementById('trim-timeline')
     const trimTimelineTrack = document.getElementById('trim-timeline-track')
@@ -369,13 +380,15 @@
     const settingsStatus = document.getElementById('settings-status')
     const jobsList = document.getElementById('jobs-list')
     const jobsHeading = document.getElementById('jobs-heading')
+    const pendingList = document.getElementById('pending-list')
+    const pendingHeading = document.getElementById('pending-heading')
     const source = new EventSource('/')
     let stopPending = false
     let concatenatePending = false
     let settingsDirty = false
     let concatOutputAutoValue = null
     let activeTab = 'trim'
-    let foldersData = { revision: null, folders: [], counts: {}, concatCounts: {}, videoCounts: {}, trimFiles: {}, rootCount: 0 }
+    let foldersData = { revision: null, folders: [], counts: {}, concatCounts: {}, videoCounts: {}, trimFiles: {}, trimDurations: {}, rootCount: 0 }
     let foldersRevision = null
     let trimState = { version: 1, files: {} }
     let trimStateMonth = ''
@@ -491,8 +504,7 @@
       }
     }
 
-    function renderJobs() {
-      const update = lastStatus
+    function renderJobs(update) {
       const jobs = update?.activeJobs ?? []
       const progress = update?.progress ?? 0
       const isProcessing = jobs.length > 0 || (update?.queueSize ?? 0) > 0
@@ -520,15 +532,30 @@
 
       if (jobs.length === 0) {
         jobsList.innerHTML = '<p class="empty">No jobs running.</p>'
-        return
+      } else {
+        jobsList.innerHTML = jobs.map((job) => `
+          <div class="job">
+            <div class="file">${escapeHtml(job.file)}${job.action ? ` <span class="muted">(${escapeHtml(job.action)})</span>` : ''}</div>
+            <div class="elapsed">${formatElapsed(job.startedAt)}</div>
+          </div>
+        `).join('')
       }
 
-      jobsList.innerHTML = jobs.map((job) => `
-        <div class="job">
-          <div class="file">${escapeHtml(job.file)}${job.action ? ` <span class="muted">(${escapeHtml(job.action)})</span>` : ''}</div>
-          <div class="elapsed">${formatElapsed(job.startedAt)}</div>
-        </div>
-      `).join('')
+      const selectedFolder = folderSelect.value
+      const allPending = Array.isArray(update?.pendingJobs) ? update.pendingJobs : []
+      const pending = selectedFolder ? allPending.filter((job) => job.folder === selectedFolder) : allPending
+      const scope = selectedFolder ? ` in ${selectedFolder}` : ''
+      pendingHeading.textContent = pending.length > 0 ? `Files to process${scope} (${pending.length})` : `Files to process${scope}`
+      if (pending.length === 0) {
+        pendingList.innerHTML = `<p class="empty">No files to process${scope}.</p>`
+      } else {
+        pendingList.innerHTML = pending.map((job) => `
+          <div class="job">
+            <div class="file">${escapeHtml(job.file)}${job.action ? ` <span class="muted">(${escapeHtml(job.action)})</span>` : ''}</div>
+            <div class="elapsed muted">${escapeHtml(job.action ?? 'pending')}</div>
+          </div>
+        `).join('')
+      }
     }
 
     function escapeHtml(value) {
@@ -696,6 +723,7 @@
         selectedTrimPointIndex = null
       }
       renderTrimTimeline()
+      updateTrimTotal()
       trimActions.hidden = !visible
       if (!visible) return
       const points = trimPointsFor(trimSelectedFile)
@@ -719,6 +747,48 @@
       trimDeleteButton.disabled = disabled
       trimDeleteButton.classList.toggle('marked', deleted)
       trimDeleteButton.setAttribute('aria-pressed', String(deleted))
+    }
+
+    function updateTrimTotal() {
+      const month = folderSelect.value
+      const files = month ? (foldersData.trimFiles?.[month] ?? []) : []
+      if (!month || trimStateMonth !== month) {
+        trimTotal.innerHTML = '<strong>Total:</strong> —'
+        return
+      }
+      if (files.length === 0) {
+        trimTotal.innerHTML = '<strong>Total:</strong> 0:00'
+        return
+      }
+
+      const durations = foldersData.trimDurations?.[month] ?? {}
+      let total = 0
+      let known = 0
+      for (const file of files) {
+        if (trimIsDeleted(file)) {
+          known++
+          continue
+        }
+        const full = durations[file]
+        const points = trimPointsFor(file)
+        // Match Convert's rules: only a valid two-point range trims a clip.
+        if (points.length === 2 && points[0] >= 0 && points[0] < points[1]) {
+          const start = full !== undefined ? Math.min(points[0], full) : points[0]
+          const end = full !== undefined ? Math.min(points[1], full) : points[1]
+          total += Math.max(0, end - start)
+          known++
+        } else if (typeof full === 'number' && Number.isFinite(full)) {
+          total += full
+          known++
+        }
+      }
+
+      if (known === 0) {
+        trimTotal.innerHTML = '<strong>Total:</strong> …'
+      } else {
+        const pending = known < files.length ? '…' : ''
+        trimTotal.innerHTML = `<strong>Total:</strong> ${formatTrimTime(total)}${pending}`
+      }
     }
 
     function clearTrimPreview() {
@@ -752,6 +822,7 @@
         if (folderSelect.value === month) {
           trimStatus.textContent = 'Could not load trim state'
           trimStatus.className = 'error'
+          trimTotal.innerHTML = '<strong>Total:</strong> —'
         }
       }
       updateTrimControls()
@@ -871,7 +942,16 @@
       const month = folderSelect.value
       const file = trimSelectedFile
       if (!month || !file || trimPending || trimStateMonth !== month) return
-      return saveTrimState(month, file, { deleted: !trimIsDeleted(file) })
+      const nextDeleted = !trimIsDeleted(file)
+      trimState = {
+        ...trimState,
+        files: {
+          ...trimState.files,
+          [file]: { ...trimState.files?.[file], deleted: nextDeleted },
+        },
+      }
+      renderTrimFiles()
+      return saveTrimState(month, file, { deleted: nextDeleted })
     }
 
     function addTrimPoint() {
@@ -903,6 +983,7 @@
       if (lastStatus) {
         renderControls(lastStatus)
         renderConcatControls(lastStatus)
+        renderJobs(lastStatus)
       }
       renderTrimFiles()
       syncTrimState()
@@ -923,7 +1004,7 @@
 
       applyFolders(lastStatus.folders)
       renderSummary(lastStatus)
-      renderJobs()
+      renderJobs(lastStatus)
       renderControls(lastStatus)
       renderConcatControls(lastStatus)
 
@@ -938,6 +1019,8 @@
       document.getElementById('mem-row').style.display = 'none'
       jobsHeading.textContent = 'Active jobs'
       jobsList.innerHTML = '<p class="empty">Connection lost. Reconnecting…</p>'
+      pendingHeading.textContent = 'Files to process'
+      pendingList.innerHTML = '<p class="empty">Connection lost. Reconnecting…</p>'
       concatJobsHeading.textContent = 'Active concatenation'
       concatJobsList.innerHTML = '<p class="empty">Connection lost. Reconnecting…</p>'
     }
@@ -953,6 +1036,7 @@
       if (lastStatus) {
         renderControls(lastStatus)
         renderConcatControls(lastStatus)
+        renderJobs(lastStatus)
       }
       renderTrimFiles(true)
       syncTrimState()

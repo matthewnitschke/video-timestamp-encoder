@@ -9,8 +9,9 @@ import {
   pruneTags,
 } from './file-attributes.ts'
 import { VIDEO_MIME_TYPES } from './trim.ts'
-import { outputPathFor, planFileAction, type ConvertJob } from './convert.ts'
+import { describeConvertJob, outputPathFor, planFileAction, type ConvertJob } from './convert.ts'
 import { getTrimStateRevision, readTrimState, type TrimState } from './trim-state.ts'
+import { getDurationRevision, getVideoDurationSeconds } from './duration.ts'
 
 const log = new Logger({ name: 'media-index' })
 const WATCH_DEBOUNCE_MS = 300
@@ -28,6 +29,13 @@ export type IndexedFile = {
   isTemporary: boolean
 }
 
+export type PlannedConvertJob = {
+  filePath: string
+  file: string
+  folder: string
+  action: string
+}
+
 export type FolderSummary = {
   revision: string
   folders: string[]
@@ -36,6 +44,10 @@ export type FolderSummary = {
   videoCounts: Record<string, number>
   rootCount: number
   trimFiles: Record<string, string[]>
+  /** Full (untrimmed) duration in seconds per video file, keyed by folder then folder-relative file. */
+  trimDurations: Record<string, Record<string, number>>
+  /** Planned Convert jobs (delete/trim/convert) for all folders. */
+  convertJobs: PlannedConvertJob[]
 }
 
 function isTemporary(relative: string): boolean {
@@ -261,7 +273,7 @@ export class MediaIndex {
 
   /** Memoized folder counts for the shared dropdown, recomputed only when the index, cached attributes, or trim marks change. */
   async summary(): Promise<FolderSummary> {
-    const revision = `${this.revision}:${getAttributeRevision()}:${getTrimStateRevision()}`
+    const revision = `${this.revision}:${getAttributeRevision()}:${getTrimStateRevision()}:${getDurationRevision()}`
     if (this.cachedSummary?.revision === revision) return this.cachedSummary
     if (!this.summaryPending || this.summaryPendingRevision !== revision) {
       this.summaryPendingRevision = revision
@@ -317,6 +329,27 @@ export class MediaIndex {
       trimFiles[folder] = this.videoFilesInFolder(folder)
     }
 
+    const trimDurations: Record<string, Record<string, number>> = {}
+    for (const folder of this.folders) trimDurations[folder] = {}
+    await Promise.all(
+      all
+        .filter((f) => f.isVideo && f.folder)
+        .map(async (f) => {
+          const seconds = await getVideoDurationSeconds(f.path)
+          if (seconds !== null) trimDurations[f.folder]![f.relativeToFolder] = seconds
+        }),
+    )
+
+    const convertJobs = jobs.map((job) => {
+      const parts = path.relative(this.dir, job.filePath).split(path.sep)
+      return {
+        filePath: job.filePath,
+        file: path.basename(job.filePath),
+        folder: parts.length > 1 ? parts[0]! : '',
+        action: describeConvertJob(job),
+      }
+    })
+
     return {
       revision,
       folders: this.folders,
@@ -325,6 +358,8 @@ export class MediaIndex {
       videoCounts,
       rootCount,
       trimFiles,
+      trimDurations,
+      convertJobs,
     }
   }
 }

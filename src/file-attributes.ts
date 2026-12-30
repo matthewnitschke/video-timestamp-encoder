@@ -16,7 +16,7 @@ export function getAttributeRevision(): number {
   return cacheRevision
 }
 
-async function fingerprint(filePath: string): Promise<string | undefined> {
+export async function fingerprint(filePath: string): Promise<string | undefined> {
   try {
     const info = await stat(filePath)
     return `${info.size}:${info.mtimeMs}:${info.ctimeMs}`

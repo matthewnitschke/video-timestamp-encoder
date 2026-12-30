@@ -17,7 +17,10 @@ open http://localhost:3000
    trim points (`T`, drag the timeline markers, or `←`/`→` to nudge the selected
    point by one frame) and/or mark whole files for deletion (`D` or **Delete**).
    Marks are saved automatically to `<folder>/.trim-state.json`; nothing touches
-   the video files yet.
+   the video files yet. The toolbar's **Total** shows the combined duration of
+   all clips in the folder after pending delete and trim marks (clip durations
+   are read directly from the `.mov`/`.mp4` `mvhd` header, with no `ffprobe`
+   subprocess).
 2. **Convert** — press **Process** on a folder. Convert handles every pending
    item for that folder through the job queue:
    - Files marked for deletion are deleted.
