@@ -15,6 +15,13 @@ export type TrimState = {
 
 export const TRIM_STATE_FILENAME = '.trim-state.json'
 
+// Bumped on every persisted trim-state write so caches (folder summaries, SSE
+// status) can react immediately without waiting for fs.watch debounce.
+let trimStateRevision = 0
+export function getTrimStateRevision(): number {
+  return trimStateRevision
+}
+
 function statePath(folderDir: string): string {
   return path.join(folderDir, TRIM_STATE_FILENAME)
 }
@@ -96,6 +103,7 @@ export async function updateTrimFile(
     const temp = `${target}.${process.pid}.${Date.now()}.tmp`
     await writeFile(temp, JSON.stringify(state, null, 2) + '\n', 'utf8')
     await rename(temp, target)
+    trimStateRevision++
     return state
   })
 }

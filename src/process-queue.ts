@@ -50,6 +50,11 @@ export class ProcessQueue<T> {
     return this.queue.length
   }
 
+  /** Items waiting in the FIFO queue (not yet picked up by a worker). */
+  get queuedItems(): T[] {
+    return this.queue.map((entry) => entry.item)
+  }
+
   get processing(): boolean {
     return this.active.length > 0
   }

@@ -149,11 +149,9 @@
 
     /* Trim tab: controls/status fixed, file list and video preview split remaining space */
     #tab-trim > .controls { margin-bottom: 0.5rem; }
-    .trim-toolbar { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.5rem; flex: none; }
+    .trim-toolbar { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem; flex: none; }
     .trim-toolbar #trim-status { margin: 0; flex: 1; min-width: 0; }
-    #trim-apply { flex: none; }
-    #trim-apply.marked { color: var(--accent); border-color: var(--accent); font-weight: 600; }
-    #trim-apply.applying { color: #b45f06; border-color: #b45f06; }
+    .trim-note { margin: 0 0 0.5rem; flex: none; font-size: 12px; }
     .trim-layout {
       flex: 1;
       min-height: 0;
@@ -175,26 +173,6 @@
     #trim-files-list a.deleted { text-decoration: line-through; color: #888; }
     #trim-files-list a.trimmed { color: var(--accent); }
     #trim-files-list a.trimmed::after { content: ' ✂'; }
-    #trim-files-list a.processing {
-      pointer-events: none;
-      opacity: 0.65;
-      color: var(--accent);
-    }
-    #trim-files-list a.processing::before {
-      content: '';
-      display: inline-block;
-      width: 0.7em;
-      height: 0.7em;
-      margin-right: 0.35em;
-      border: 2px solid currentColor;
-      border-top-color: transparent;
-      border-radius: 50%;
-      animation: trim-spin 0.7s linear infinite;
-      vertical-align: -0.05em;
-    }
-    @keyframes trim-spin {
-      to { transform: rotate(360deg); }
-    }
     .trim-preview { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
     .trim-preview video { width: 100%; flex: 1; min-height: 0; object-fit: contain; background: #000; }
     .trim-timeline { flex: none; margin-top: 0.5rem; }
@@ -275,15 +253,15 @@
 
   <div class="tabs">
     <nav class="tab-buttons" role="tablist">
-      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="convert">Convert</button>
-      <button class="tab-btn" role="tab" aria-selected="false" data-tab="trim">Trim</button>
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="trim">Trim</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="convert">Convert</button>
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="concatenate">Concatenate</button>
     </nav>
     <select id="folder-select" disabled aria-label="Select folder"></select>
   </div>
 
-  <div class="tab-panel active" id="tab-convert" role="tabpanel">
-    <div class="summary">
+  <div class="tab-panel" id="tab-convert" role="tabpanel">
+    <div class="summary" title="Converts unburned .mov files to .mp4 with date overlay, and applies trims and deletions marked in Trim.">
       <span class="label">Queue:</span> <span id="sum-queue">—</span>
     </div>
 
@@ -305,7 +283,7 @@
       <form id="settings-form">
         <label>Parallel jobs
           <input id="setting-parallelJobs" name="parallelJobs" type="number" min="1" step="1">
-          <small>Number of conversion/overlay jobs to run at once. Increasing can improve throughput, but uses more CPU and RAM; keep <code>parallelJobs × threads</code> near physical core count. 4K encodes can use over 1 GiB each. Scaling up takes effect immediately.</small>
+          <small>Number of jobs to run at once (converting + stamping .mov files, trimming marked clips, deleting marked files). Trimming and stamping happen in a single encode pass. Increasing concurrency can improve throughput, but uses more CPU and RAM; keep <code>parallelJobs × threads</code> near physical core count. 4K encodes can use over 1 GiB each. Scaling up takes effect immediately.</small>
         </label>
         <div class="row">
           <button type="submit">Save settings</button>
@@ -315,11 +293,11 @@
     </fieldset>
   </div>
 
-  <div class="tab-panel" id="tab-trim" role="tabpanel">
+  <div class="tab-panel active" id="tab-trim" role="tabpanel">
     <div class="trim-toolbar">
       <p id="trim-status" class="muted">Select a month to see its video files.</p>
-      <button id="trim-apply" disabled>Apply</button>
     </div>
+    <p class="muted trim-note">Marks are saved automatically and applied by the <strong>Convert</strong> pass (trim, date stamp, and MP4 conversion in one step; files marked for deletion are removed). Clear marks here, then switch to Convert and press Process.</p>
 
     <div class="trim-layout">
       <div class="trim-files">
@@ -382,7 +360,6 @@
     const trimPointDeleteButton = document.getElementById('trim-point-delete')
     const trimPointsInfo = document.getElementById('trim-points-info')
     const trimDeleteButton = document.getElementById('trim-delete')
-    const trimApplyButton = document.getElementById('trim-apply')
     const concatenateButton = document.getElementById('concatenate')
     const concatOutput = document.getElementById('concat-output')
     const concatStatus = document.getElementById('concat-status')
@@ -397,7 +374,7 @@
     let concatenatePending = false
     let settingsDirty = false
     let concatOutputAutoValue = null
-    let activeTab = 'convert'
+    let activeTab = 'trim'
     let foldersData = { revision: null, folders: [], counts: {}, concatCounts: {}, videoCounts: {}, trimFiles: {}, rootCount: 0 }
     let foldersRevision = null
     let trimState = { version: 1, files: {} }
@@ -407,8 +384,6 @@
     let selectedTrimPointIndex = null
     let trimPointSaveTimer = null
     let pendingTrimPointSave = null
-    let trimApplyRunning = false
-    let trimApplyProcessingFiles = new Set()
     const FRAME_STEP_SECONDS = 1 / 30
 
     // Tab switching
@@ -548,9 +523,9 @@
         return
       }
 
-      jobsList.innerHTML = jobs.map((job, i) => `
+      jobsList.innerHTML = jobs.map((job) => `
         <div class="job">
-          <div class="file">${escapeHtml(job.file)}</div>
+          <div class="file">${escapeHtml(job.file)}${job.action ? ` <span class="muted">(${escapeHtml(job.action)})</span>` : ''}</div>
           <div class="elapsed">${formatElapsed(job.startedAt)}</div>
         </div>
       `).join('')
@@ -630,7 +605,7 @@
       const countKey = activeTab === 'convert' ? 'counts'
         : activeTab === 'trim' ? 'videoCounts' : 'concatCounts'
       const titles = {
-        convert: 'Select folder (convertible files)',
+        convert: 'Select folder (files to convert, trim, or delete)',
         trim: 'Select month (video files)',
         concatenate: 'Select folder (burned clips)',
       }
@@ -714,40 +689,6 @@
       }
     }
 
-    function countTrimActions() {
-      let deletes = 0
-      let trims = 0
-      for (const [file, entry] of Object.entries(trimState.files ?? {})) {
-        if (entry.deleted) deletes++
-        if (entry.trimPoints && entry.trimPoints.length === 2) trims++
-      }
-      return { deletes, trims }
-    }
-
-    function updateTrimApplyButton() {
-      const month = folderSelect.value
-      const disabled = !month || trimPending || trimStateMonth !== month
-      const { deletes, trims } = countTrimActions()
-      const total = deletes + trims
-      const applying = trimApplyRunning
-      trimApplyButton.disabled = disabled || (total === 0 && !applying)
-      trimApplyButton.classList.toggle('marked', total > 0 && !applying)
-      trimApplyButton.classList.toggle('applying', applying)
-      if (applying) {
-        const active = lastStatus?.activeTrimApplies?.length ?? 0
-        const queued = lastStatus?.trimApplyQueueSize ?? 0
-        const progress = lastStatus?.trimApplyProgress ?? 0
-        trimApplyButton.textContent = active > 0
-          ? `Applying… (${progress}% done, ${active} active, ${queued} queued)`
-          : 'Applying…'
-      } else {
-        const parts = []
-        if (deletes > 0) parts.push(`${deletes} delete${deletes === 1 ? '' : 's'}`)
-        if (trims > 0) parts.push(`${trims} trim${trims === 1 ? '' : 's'}`)
-        trimApplyButton.textContent = parts.length > 0 ? `Apply (${parts.join(', ')})` : 'Apply'
-      }
-    }
-
     function updateTrimControls() {
       const visible = Boolean(trimSelectedFile && folderSelect.value)
       if (visible && selectedTrimPointIndex !== null &&
@@ -759,7 +700,7 @@
       if (!visible) return
       const points = trimPointsFor(trimSelectedFile)
       const deleted = trimIsDeleted(trimSelectedFile)
-      const disabled = trimPending || trimApplyRunning || trimStateMonth !== folderSelect.value
+      const disabled = trimPending || trimStateMonth !== folderSelect.value
       trimPointButton.disabled = disabled || points.length >= 2
       trimPointButton.classList.toggle('marked', points.length > 0)
       trimPointButton.textContent = points.length === 0
@@ -778,7 +719,6 @@
       trimDeleteButton.disabled = disabled
       trimDeleteButton.classList.toggle('marked', deleted)
       trimDeleteButton.setAttribute('aria-pressed', String(deleted))
-      updateTrimApplyButton()
     }
 
     function clearTrimPreview() {
@@ -829,25 +769,23 @@
         clearTrimPreview()
         trimStatus.textContent = 'Select a month to see its video files.'
         trimStatus.className = 'muted'
-        updateTrimApplyButton()
         return
       }
 
       if (clear) clearTrimPreview()
       const files = foldersData.trimFiles?.[month] ?? []
       const markedCount = files.filter(trimIsDeleted).length
-      const trimmedCount = files.filter(file => trimPointsFor(file).length > 0).length
+      const trimmedCount = files.filter(file => trimPointsFor(file).length === 2).length
       trimStatus.textContent = `${files.length} video ${files.length === 1 ? 'file' : 'files'}` +
-        (markedCount ? ` · ${markedCount} deleted` : '') +
-        (trimmedCount ? ` · ${trimmedCount} trimmed` : '')
+        (markedCount ? ` · ${markedCount} marked for deletion` : '') +
+        (trimmedCount ? ` · ${trimmedCount} marked to trim` : '')
       trimStatus.className = 'muted'
       trimFilesList.innerHTML = files.map(file => {
         const url = trimMediaUrl(month, file)
         const classes = [
           trimSelectedFile === file ? 'active' : '',
           trimIsDeleted(file) ? 'deleted' : '',
-          trimPointsFor(file).length > 0 ? 'trimmed' : '',
-          trimApplyProcessingFiles.has(file) ? 'processing' : '',
+          trimPointsFor(file).length === 2 ? 'trimmed' : '',
         ].filter(Boolean).join(' ')
         return `<li><a href="${escapeHtml(url)}" data-file="${escapeHtml(file)}"${classes ? ` class="${classes}"` : ''}>${escapeHtml(file)}</a></li>`
       }).join('')
@@ -856,7 +794,6 @@
     }
 
     function selectTrimFile(file) {
-      if (trimApplyProcessingFiles.has(file)) return
       const link = Array.from(trimFilesList.querySelectorAll('a'))
         .find(a => a.dataset.file === file)
       if (!link) return
@@ -954,6 +891,7 @@
 
     function applyFolders(data) {
       if (!data || data.revision === foldersRevision) return
+      const firstLoad = foldersRevision === null
       foldersRevision = data.revision
       foldersData = data
       const previous = folderSelect.value
@@ -968,6 +906,11 @@
       }
       renderTrimFiles()
       syncTrimState()
+      // Refresh trim marks after Convert deletes files or clears completed marks.
+      if (!firstLoad && activeTab === 'trim' && folderSelect.value === trimStateMonth &&
+          !trimPending && !pendingTrimPointSave) {
+        void loadTrimState(folderSelect.value)
+      }
     }
 
     source.addEventListener('status', (event) => {
@@ -983,16 +926,6 @@
       renderJobs()
       renderControls(lastStatus)
       renderConcatControls(lastStatus)
-
-      // Track trim apply progress and clear the running flag when done.
-      const trimApplyActive = (lastStatus.activeTrimApplies?.length ?? 0) > 0 || (lastStatus.trimApplyQueueSize ?? 0) > 0
-      if (trimApplyRunning && !trimApplyActive) {
-        trimApplyRunning = false
-        trimApplyProcessingFiles = new Set()
-        // Reload trim state so trimmed files show updated state.
-        if (folderSelect.value) void loadTrimState(folderSelect.value)
-      }
-      updateTrimApplyButton()
 
       if (!settingsDirty && lastStatus.settings) {
         setSettingsForm(lastStatus.settings)
@@ -1174,7 +1107,7 @@
 
     for (const marker of [trimStartMarker, trimEndMarker]) {
       marker.addEventListener('pointerdown', (event) => {
-        if (trimPending || trimApplyRunning) return
+        if (trimPending) return
         const month = folderSelect.value
         const file = trimSelectedFile
         if (!month || !file || trimStateMonth !== month) return
@@ -1216,65 +1149,8 @@
       void toggleTrimDeletion()
     })
 
-    async function applyTrimState() {
-      const month = folderSelect.value
-      if (!month || trimApplyRunning || trimStateMonth !== month) return
-      const { deletes, trims } = countTrimActions()
-      if (deletes === 0 && trims === 0) return
-
-      const parts = []
-      if (deletes > 0) parts.push(`permanently delete ${deletes} file${deletes === 1 ? '' : 's'}`)
-      if (trims > 0) parts.push(`trim ${trims} file${trims === 1 ? '' : 's'} to their marked ranges`)
-      const message = `This will ${parts.join(' and ')}.\n\nThis action cannot be undone. Continue?`
-      if (!window.confirm(message)) return
-
-      trimApplyRunning = true
-      updateTrimApplyButton()
-      trimStatus.textContent = 'Applying changes…'
-      trimStatus.className = 'muted'
-
-      try {
-        const response = await fetch(`/trim-apply?${new URLSearchParams({ month })}`, { method: 'POST' })
-        const body = await response.json().catch(() => ({}))
-        if (!response.ok || body.ok === false) {
-          trimStatus.textContent = body.message || 'Apply failed'
-          trimStatus.className = 'error'
-          trimApplyRunning = false
-          trimApplyProcessingFiles = new Set()
-          updateTrimApplyButton()
-          return
-        }
-
-        const { deleted = 0, queued = 0, processingFiles = [] } = body
-        trimApplyProcessingFiles = new Set(processingFiles)
-        trimStatus.textContent = `Applied: ${deleted} deleted, ${queued} trim${queued === 1 ? '' : 's'} queued` +
-          (body.deleteErrors?.length ? ` · ${body.deleteErrors.length} delete error(s)` : '')
-        if (body.deleteErrors?.length) trimStatus.className = 'error'
-
-        // Reload trim state so deleted files disappear immediately.
-        await loadTrimState(month)
-      } catch {
-        trimStatus.textContent = 'Apply request failed'
-        trimStatus.className = 'error'
-        trimApplyRunning = false
-        trimApplyProcessingFiles = new Set()
-        updateTrimApplyButton()
-      } finally {
-        // trimApplyRunning stays true while queued trims are in flight.
-        // It will be cleared once the status stream reports no active/queued trim applies.
-        const { deletes: d, trims: t } = countTrimActions()
-        if (d === 0 && t === 0 && (lastStatus?.trimApplyQueueSize ?? 0) === 0 && (lastStatus?.activeTrimApplies?.length ?? 0) === 0) {
-          trimApplyRunning = false
-          trimApplyProcessingFiles = new Set()
-          updateTrimApplyButton()
-          renderTrimFiles()
-        }
-      }
-    }
-
-    trimApplyButton.addEventListener('click', () => {
-      void applyTrimState()
-    })
+    renderFolderOptions()
+    renderTrimFiles()
 
     document.addEventListener('keydown', (event) => {
       const trimPanel = document.getElementById('tab-trim')
@@ -1294,17 +1170,17 @@
           break
         case 'ArrowRight':
           event.preventDefault()
-          if (selectedTrimPointIndex !== null && !trimApplyRunning) stepSelectedTrimPoint(1)
+          if (selectedTrimPointIndex !== null) stepSelectedTrimPoint(1)
           else seekTrimPlayback(5)
           break
         case 'ArrowLeft':
           event.preventDefault()
-          if (selectedTrimPointIndex !== null && !trimApplyRunning) stepSelectedTrimPoint(-1)
+          if (selectedTrimPointIndex !== null) stepSelectedTrimPoint(-1)
           else seekTrimPlayback(-5)
           break
         case 'Delete':
         case 'Backspace':
-          if (selectedTrimPointIndex !== null && !trimApplyRunning) {
+          if (selectedTrimPointIndex !== null) {
             event.preventDefault()
             void deleteSelectedTrimPoint()
           }
@@ -1315,17 +1191,13 @@
           break
         case 'd':
         case 'D':
-          if (!trimApplyRunning) {
-            event.preventDefault()
-            void toggleTrimDeletion()
-          }
+          event.preventDefault()
+          void toggleTrimDeletion()
           break
         case 't':
         case 'T':
-          if (!trimApplyRunning) {
-            event.preventDefault()
-            void addTrimPoint()
-          }
+          event.preventDefault()
+          void addTrimPoint()
           break
         case 'Escape':
           if (selectedTrimPointIndex !== null) {

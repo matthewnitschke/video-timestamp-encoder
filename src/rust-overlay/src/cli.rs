@@ -5,8 +5,10 @@ use std::path::PathBuf;
 pub const USAGE: &str = "\
 video-date-overlay - burn a MM/DD/YYYY date into the top-left of a video
 
-The date is the only change: resolution, aspect ratio, frame timing, pixel
-format, color tags and audio streams are all preserved from the input.
+Aside from the date overlay and an optional trim window, the video is preserved:
+resolution, aspect ratio, frame timing, pixel format, color tags and audio
+streams are kept from the input. Trimming and conversion to a different
+container (e.g. .mov -> .mp4) happen in the same encode pass.
 
 USAGE:
     video-date-overlay [OPTIONS] <INPUT> [OUTPUT]
@@ -20,6 +22,15 @@ DATE:
     -d, --date <DATE>           Date to burn in (MM/DD/YYYY, YYYY-MM-DD or
                                 YYYYMMDD). Defaults to the leading date of the
                                 input filename, e.g. 2025-01-21_19-50-09.mp4.
+
+TRIM:
+        --start <SECONDS>       Start of the segment to keep, in seconds
+                                [default: beginning of input]
+        --end <SECONDS>         End of the segment to keep, in seconds
+                                [default: end of input]
+        --no-overlay            Do not draw the date (useful when trimming a
+                                video that already has it burned in). No date
+                                argument or filename date is needed
 
 OVERLAY:
         --font <PATH>           TTF/OTF font to use (default: embedded B612 Mono)
@@ -77,6 +88,9 @@ pub struct Options {
     pub preset: String,
     pub threads: usize,
     pub encoder_threads: usize,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub no_overlay: bool,
     pub overwrite: bool,
     pub in_place: bool,
     pub copy_metadata: bool,
@@ -106,6 +120,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
     let mut preset = "superfast".to_string();
     let mut threads = 0usize;
     let mut encoder_threads = 0usize;
+    let mut start = None;
+    let mut end = None;
+    let mut no_overlay = false;
     let mut overwrite = false;
     let mut in_place = false;
     let mut copy_metadata = true;
@@ -169,6 +186,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
                     .parse()
                     .map_err(|_| "--encoder-threads: expected a number".to_string())?
             }
+            "--start" => {
+                start = Some(parse_f64("--start", take_value("--start", inline)?)?)
+            }
+            "--end" => end = Some(parse_f64("--end", take_value("--end", inline)?)?),
+            "--no-overlay" => no_overlay = true,
             "-y" | "--overwrite" => overwrite = true,
             "--in-place" => in_place = true,
             "--no-metadata" => copy_metadata = false,
@@ -210,6 +232,21 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
     if !(0.0..=51.0).contains(&crf) {
         return Err("--crf must be between 0 and 51".into());
     }
+    if let Some(start) = start {
+        if !start.is_finite() || start < 0.0 {
+            return Err("--start must be a non-negative number of seconds".into());
+        }
+    }
+    if let Some(end) = end {
+        if !end.is_finite() || end <= 0.0 {
+            return Err("--end must be a positive number of seconds".into());
+        }
+    }
+    if let (Some(start), Some(end)) = (start, end) {
+        if end <= start {
+            return Err("--end must be greater than --start".into());
+        }
+    }
 
     let output = if in_place {
         if output.is_some() && output.as_ref() != Some(&input) {
@@ -237,6 +274,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Outcome, String>
         preset,
         threads,
         encoder_threads,
+        start,
+        end,
+        no_overlay,
         overwrite,
         in_place,
         copy_metadata,
@@ -310,5 +350,35 @@ mod tests {
         assert!(parse_error(&["app", "--width", "1920", "in.mp4"]).is_some());
         assert!(parse_error(&["app", "--fps", "30", "in.mp4"]).is_some());
         assert!(parse_error(&["app", "--audio-rate", "48000", "in.mp4"]).is_some());
+    }
+
+    #[test]
+    fn parses_trim_and_no_overlay() {
+        let options = options(&[
+            "app",
+            "--start",
+            "1.5",
+            "--end=4.25",
+            "--no-overlay",
+            "in.mov",
+            "out.mp4",
+        ]);
+        assert_eq!(options.start, Some(1.5));
+        assert_eq!(options.end, Some(4.25));
+        assert!(options.no_overlay);
+        assert!(!options.in_place);
+        assert_eq!(options.input, PathBuf::from("in.mov"));
+        assert_eq!(options.output, PathBuf::from("out.mp4"));
+    }
+
+    #[test]
+    fn rejects_invalid_trim_ranges() {
+        let parse_error = |args: &[&str]| parse(args.iter().map(|s| s.to_string())).err();
+        assert!(parse_error(&["app", "--start", "-1", "in.mov"]).is_some());
+        assert!(parse_error(&["app", "--start", "nan", "in.mov"]).is_some());
+        assert!(parse_error(&["app", "--end", "0", "in.mov"]).is_some());
+        assert!(parse_error(&["app", "--start", "5", "--end", "5", "in.mov"]).is_some());
+        assert!(parse_error(&["app", "--start", "6", "--end", "5", "in.mov"]).is_some());
+        assert!(parse_error(&["app", "--start", "0", "--end", "5", "in.mov"]).is_none());
     }
 }

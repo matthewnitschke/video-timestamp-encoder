@@ -1,10 +1,11 @@
-//! Decode -> overlay -> encode/mux pipeline built directly on libav*.
+//! Decode -> optional trim -> optional overlay -> encode/mux on libav*.
 //!
-//! Burning the date is the only transformation applied to the video: no
-//! scaling, canvas/letterbox, frame-rate conform, color/tone mapping, or audio
-//! re-encoding. Source resolution, pixel format, color tags, timestamps and
-//! non-video streams are preserved, and the encoder family matches the input
-//! codec (HEVC -> x265, H.264 -> x264) at a visually lossless CRF.
+//! Burning the date and trimming to an optional `[start, end)` window are the
+//! only transformations applied: no scaling, canvas/letterbox, frame-rate
+//! conform, color/tone mapping, or audio re-encoding. Source resolution, pixel
+//! format, color tags, frame timing and non-video streams are preserved, and the
+//! encoder family matches the input codec (HEVC -> x265, H.264 -> x264) at a
+//! visually lossless CRF.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,11 +94,24 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
     if rotation != Rotation::None && !keeps_rotation(&opts.output) {
         bail!("this video is rotated; use an .mp4, .mov, .m4v or .mkv output so the rotation is kept");
     }
-    let range = if source_color.range == color::Range::JPEG {
-        Range::Pc
-    } else {
-        Range::Tv
-    };
+
+    let trim_start_ts = opts
+        .start
+        .and_then(|seconds| seconds_to_ticks(seconds, time_base));
+    let trim_end_ts = opts
+        .end
+        .and_then(|seconds| seconds_to_ticks(seconds, time_base));
+
+    // Seek close to (but never past) the start point, then decode and discard
+    // pre-start frames for frame-accurate cuts. If seeking fails we still decode
+    // from the beginning and drop frames outside the window.
+    if let Some(seconds) = opts.start {
+        if seconds > 0.0 {
+            let target_us = (seconds * 1_000_000.0).round() as i64;
+            let _ = ictx.seek(target_us, ..target_us);
+            decoder.flush();
+        }
+    }
 
     // --------------------------------------------------------------- encoders
     let encoder_candidates = choose_encoder(&opts.encoder, codec_id);
@@ -167,10 +181,17 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
                 (*(*ptr).codecpar).codec_tag = 0;
             }
         }
+        let stream_tb = stream.time_base();
         copies.push(CopyStream {
             in_index: stream.index(),
             out_index: out.index(),
-            in_time_base: stream.time_base(),
+            in_time_base: stream_tb,
+            start_ts: opts
+                .start
+                .and_then(|seconds| seconds_to_ticks(seconds, stream_tb)),
+            end_ts: opts
+                .end
+                .and_then(|seconds| seconds_to_ticks(seconds, stream_tb)),
         });
     }
 
@@ -192,56 +213,76 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
         .context("writing output header")?;
 
     // ----------------------------------------------------------- overlay mask
-    let font_bytes = match &opts.font {
-        Some(path) => fs::read(path).with_context(|| format!("reading font {}", path.display()))?,
-        None => DEFAULT_FONT.to_vec(),
+    let overlay_cfg = if opts.no_overlay {
+        None
+    } else {
+        let range = if source_color.range == color::Range::JPEG {
+            Range::Pc
+        } else {
+            Range::Tv
+        };
+        let font_bytes = match &opts.font {
+            Some(path) => fs::read(path).with_context(|| format!("reading font {}", path.display()))?,
+            None => DEFAULT_FONT.to_vec(),
+        };
+        let font = mask::load_font(&font_bytes)?;
+
+        let font_size =
+            (((width as f64).powi(2) + (height as f64).powi(2)).sqrt() / opts.font_size_divisor).round();
+        let text_mask = mask::render(&font, date_text, font_size as f32);
+        if text_mask.is_empty() {
+            bail!("rendered overlay mask is empty");
+        }
+
+        // Margins are measured on the displayed (upright) video.
+        let (display_width, display_height) = if rotation.swapped() {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let (text_mask, dest_x, dest_y) = rotation.to_stored(
+            text_mask,
+            (display_width as f64 / opts.margin_divisor) as usize,
+            (display_height as f64 / opts.margin_divisor) as usize,
+            width as usize,
+            height as usize,
+        )?;
+        let ink_x = dest_x + text_mask.left;
+        let ink_y = dest_y + text_mask.top;
+
+        let chroma = mask::chroma_mask(
+            &text_mask,
+            ink_x,
+            ink_y,
+            layout.log2_chroma_w,
+            layout.log2_chroma_h,
+        );
+        Some(OverlayConfig {
+            mask: text_mask,
+            chroma: ChromaMask {
+                x: chroma.0,
+                y: chroma.1,
+                width: chroma.2,
+                height: chroma.3,
+                data: chroma.4,
+            },
+            dest_x,
+            dest_y,
+            range,
+            white: opts.color == Color::White,
+            layout,
+        })
     };
-    let font = mask::load_font(&font_bytes)?;
 
-    let font_size =
-        (((width as f64).powi(2) + (height as f64).powi(2)).sqrt() / opts.font_size_divisor).round();
-    let text_mask = mask::render(&font, date_text, font_size as f32);
-    if text_mask.is_empty() {
-        bail!("rendered overlay mask is empty");
-    }
-
-    // Margins are measured on the displayed (upright) video.
     let (display_width, display_height) = if rotation.swapped() {
         (height, width)
     } else {
         (width, height)
     };
-    let (text_mask, dest_x, dest_y) = rotation.to_stored(
-        text_mask,
-        (display_width as f64 / opts.margin_divisor) as usize,
-        (display_height as f64 / opts.margin_divisor) as usize,
-        width as usize,
-        height as usize,
-    )?;
-    let ink_x = dest_x + text_mask.left;
-    let ink_y = dest_y + text_mask.top;
-
-    let chroma = mask::chroma_mask(
-        &text_mask,
-        ink_x,
-        ink_y,
-        layout.log2_chroma_w,
-        layout.log2_chroma_h,
-    );
-    let cfg = OverlayConfig {
-        mask: text_mask,
-        chroma: ChromaMask {
-            x: chroma.0,
-            y: chroma.1,
-            width: chroma.2,
-            height: chroma.3,
-            data: chroma.4,
-        },
-        dest_x,
-        dest_y,
-        range,
-        white: opts.color == Color::White,
-        layout,
+    let font_size = if opts.no_overlay {
+        0.0
+    } else {
+        (((width as f64).powi(2) + (height as f64).powi(2)).sqrt() / opts.font_size_divisor).round()
     };
 
     // ------------------------------------------------------------ frame loop
@@ -252,6 +293,7 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
         converted: frame::Video::empty(),
         last_pts: None,
         fallback_pts: 0,
+        pts_offset: trim_start_ts.unwrap_or(0),
         out_index: video_out_index,
         time_base,
         fps: source_fps,
@@ -261,10 +303,14 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
     let mut timings = Timings::default();
     let mut decoded = frame::Video::empty();
     let mut frames: u64 = 0;
+    let mut reached_end = false;
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stderr());
 
     let result = (|| -> Result<()> {
         for (stream, packet) in ictx.packets() {
+            if reached_end {
+                break;
+            }
             let index = stream.index();
             if index == video_index {
                 let now = Instant::now();
@@ -275,11 +321,30 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
                     if result.is_err() {
                         break;
                     }
-                    process_frame(&mut decoded, &cfg, &mut state, &mut octx, &mut timings)?;
+                    let frame_ts = decoded.pts().or_else(|| decoded.timestamp());
+                    match trim_decision(frame_ts, trim_start_ts, trim_end_ts) {
+                        TrimDecision::BeforeStart => continue,
+                        TrimDecision::AfterEnd => {
+                            reached_end = true;
+                            break;
+                        }
+                        TrimDecision::Keep => {}
+                    }
+                    process_frame(&mut decoded, overlay_cfg.as_ref(), &mut state, &mut octx, &mut timings)?;
                     frames += 1;
                 }
             } else if let Some(copy) = copies.iter().find(|c| c.in_index == index) {
+                let packet_ts = packet.pts().or_else(|| packet.dts());
+                if trim_decision(packet_ts, copy.start_ts, copy.end_ts) != TrimDecision::Keep {
+                    continue;
+                }
                 let mut packet = packet;
+                if let Some(offset) = copy.start_ts {
+                    let pts = packet.pts().map(|p| p - offset);
+                    let dts = packet.dts().map(|d| d - offset);
+                    packet.set_pts(pts);
+                    packet.set_dts(dts);
+                }
                 packet.set_stream(copy.out_index);
                 let out_time_base = octx
                     .stream(copy.out_index)
@@ -296,9 +361,15 @@ pub fn run(opts: &Options, date_text: &str) -> Result<Report> {
             }
         }
 
-        if decoder.send_eof().is_ok() {
+        if !reached_end && decoder.send_eof().is_ok() {
             while decoder.receive_frame(&mut decoded).is_ok() {
-                process_frame(&mut decoded, &cfg, &mut state, &mut octx, &mut timings)?;
+                let frame_ts = decoded.pts().or_else(|| decoded.timestamp());
+                match trim_decision(frame_ts, trim_start_ts, trim_end_ts) {
+                    TrimDecision::BeforeStart => continue,
+                    TrimDecision::AfterEnd => break,
+                    TrimDecision::Keep => {}
+                }
+                process_frame(&mut decoded, overlay_cfg.as_ref(), &mut state, &mut octx, &mut timings)?;
                 frames += 1;
             }
         }
@@ -510,6 +581,38 @@ struct CopyStream {
     in_index: usize,
     out_index: usize,
     in_time_base: Rational,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+}
+
+fn seconds_to_ticks(seconds: f64, tb: Rational) -> Option<i64> {
+    if tb.numerator() <= 0 || tb.denominator() <= 0 {
+        return None;
+    }
+    Some((seconds * tb.denominator() as f64 / tb.numerator() as f64).round() as i64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrimDecision {
+    Keep,
+    BeforeStart,
+    AfterEnd,
+}
+
+fn trim_decision(
+    ts: Option<i64>,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+) -> TrimDecision {
+    if let Some(ts) = ts {
+        if start_ts.is_some_and(|start| ts < start) {
+            return TrimDecision::BeforeStart;
+        }
+        if end_ts.is_some_and(|end| ts >= end) {
+            return TrimDecision::AfterEnd;
+        }
+    }
+    TrimDecision::Keep
 }
 
 struct OverlayConfig {
@@ -539,6 +642,7 @@ struct EncodeState {
     converted: frame::Video,
     last_pts: Option<i64>,
     fallback_pts: i64,
+    pts_offset: i64,
     out_index: usize,
     time_base: Rational,
     fps: Rational,
@@ -550,7 +654,7 @@ struct EncodeState {
 
 fn process_frame(
     decoded: &mut frame::Video,
-    cfg: &OverlayConfig,
+    cfg: Option<&OverlayConfig>,
     state: &mut EncodeState,
     octx: &mut format::context::Output,
     timings: &mut Timings,
@@ -593,9 +697,9 @@ fn process_frame(
 
     set_frame_color(work, frame_color);
 
-    // Pass source timestamps through unchanged (monotonic guard only).
+    // Pass source timestamps through shifted by the trim offset (monotonic guard only).
     let pts = match work.pts().or_else(|| work.timestamp()) {
-        Some(ticks) => ticks,
+        Some(ticks) => ticks - state.pts_offset,
         None => {
             let ticks = state.fallback_pts;
             state.fallback_pts += 1;
@@ -610,24 +714,26 @@ fn process_frame(
     work.set_pts(Some(pts));
     work.set_kind(picture::Type::None);
 
-    let now = Instant::now();
-    // The decoder may still be predicting later frames from this buffer; drawing
-    // into it directly would smear the text across them.
-    let writable = unsafe { ffi::av_frame_make_writable(work.as_mut_ptr()) };
-    if writable < 0 {
-        return Err(ffmpeg::Error::from(writable)).context("copying frame for overlay");
+    if let Some(cfg) = cfg {
+        let now = Instant::now();
+        // The decoder may still be predicting later frames from this buffer; drawing
+        // into it directly would smear the text across them.
+        let writable = unsafe { ffi::av_frame_make_writable(work.as_mut_ptr()) };
+        if writable < 0 {
+            return Err(ffmpeg::Error::from(writable)).context("copying frame for overlay");
+        }
+        overlay::apply(
+            work,
+            &cfg.mask,
+            &cfg.chroma,
+            cfg.dest_x,
+            cfg.dest_y,
+            cfg.range,
+            cfg.white,
+            cfg.layout,
+        );
+        timings.overlay += now.elapsed();
     }
-    overlay::apply(
-        work,
-        &cfg.mask,
-        &cfg.chroma,
-        cfg.dest_x,
-        cfg.dest_y,
-        cfg.range,
-        cfg.white,
-        cfg.layout,
-    );
-    timings.overlay += now.elapsed();
 
     let now = Instant::now();
     state
@@ -935,5 +1041,25 @@ mod tests {
         assert_eq!(Range::Pc.luma_value(true, 8), 255);
         assert_eq!(Range::Tv.luma_value(false, 10), 64);
         assert_eq!(Range::chroma_value(10), 512);
+    }
+
+    #[test]
+    fn trim_decisions_cover_window() {
+        let start = Some(300); // 0.5s at 1/600
+        let end = Some(900); // 1.5s at 1/600
+        assert_eq!(trim_decision(Some(299), start, end), TrimDecision::BeforeStart);
+        assert_eq!(trim_decision(Some(300), start, end), TrimDecision::Keep);
+        assert_eq!(trim_decision(Some(899), start, end), TrimDecision::Keep);
+        assert_eq!(trim_decision(Some(900), start, end), TrimDecision::AfterEnd);
+        assert_eq!(trim_decision(None, start, end), TrimDecision::Keep);
+        assert_eq!(trim_decision(Some(0), None, None), TrimDecision::Keep);
+    }
+
+    #[test]
+    fn converts_seconds_to_timebase_ticks() {
+        let tb = Rational::new(1, 600);
+        assert_eq!(seconds_to_ticks(1.5, tb), Some(900));
+        assert_eq!(seconds_to_ticks(0.0, tb), Some(0));
+        assert_eq!(seconds_to_ticks(1.0, Rational::new(0, 1)), None);
     }
 }

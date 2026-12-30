@@ -1,13 +1,15 @@
 # video-date-overlay
 
 Burns a `MM/DD/YYYY` date into the top-left corner of a video, sized relative to
-the frame so it looks identical at 720p, 1080p, 4K, and beyond.
+the frame so it looks identical at 720p, 1080p, 4K, and beyond. Can also trim to
+a `[start, end)` window and change container (e.g. `.mov` → `.mp4`) in the same
+encode pass, or run with `--no-overlay` to trim/re-mux already-stamped clips.
 
-Date text is the **only** change made to the video. There is no scaling,
-letterboxing, frame-rate conversion, tone mapping, or color-space conversion:
-the source resolution, SAR, pixel format, color tags, timestamps, and non-video
-streams are preserved. The video encoder matches the source codec family
-(HEVC → `libx265`, H.264 → `libx264`) with a visually lossless CRF.
+Apart from the optional date overlay and trim window, the video is unchanged:
+there is no letterboxing, frame-rate conversion, tone mapping, or color-space
+conversion. Source resolution, SAR, pixel format, color tags, frame timing, and
+non-video streams are preserved. The video encoder matches the source codec
+family (HEVC → `libx265`, H.264 → `libx264`) with a visually lossless CRF.
 
 - The date is rasterized **once** into an anti-aliased coverage mask.
 - Each frame only touches the glyph rectangle, with a precomputed
@@ -57,6 +59,12 @@ video-date-overlay --date 01/21/2025 input.mp4 output.mp4
 # Replace the file in place (written to a temp file, then atomically renamed)
 video-date-overlay --in-place --date 01/21/2025 input.mp4
 
+# Trim + convert .mov to .mp4 + burn the date in one pass (tags burned=1)
+video-date-overlay --start 3.5 --end 12.0 -y 2025-01-21_19-50-09.mov 2025-01-21_19-50-09.mp4
+
+# Trim an already-stamped clip in place without drawing the date again
+video-date-overlay --no-overlay --start 1.0 --end 4.0 --in-place 2025-01-21_19-50-09.mp4
+
 # Measure where time goes
 video-date-overlay --benchmark --date 01/21/2025 input.mp4 output.mp4
 ```
@@ -88,6 +96,9 @@ scales with the frame diagonal instead of being a fixed pixel size.
 | `--preset <NAME>` | `superfast` | x264/x265 preset |
 | `--threads <N>` | `0` | Decoder threads; `0` lets ffmpeg pick one per core |
 | `--encoder-threads <N>` | `0` | Encoder threads; `0` lets the encoder pick one per core |
+| `--start <SECONDS>` | `0` | Start of the kept segment (keyframe seek + exact frame decode cut) |
+| `--end <SECONDS>` | EOF | End of the kept segment (exclusive) |
+| `--no-overlay` | off | Do not draw the date (no `--date` or filename date needed) |
 | `--no-metadata` | off | Do not copy metadata, do not tag `burned=1` |
 | `-q, --quiet` | off | Suppress progress output |
 | `--benchmark` | off | Per-stage timings |
@@ -106,7 +117,8 @@ scales with the frame diagonal instead of being a fixed pixel size.
 - **Full range:** `yuvj*` input is tagged full range and the overlay uses 255
   instead of 235 for white (scaled to the source bit depth).
 - **Timestamps:** source frame timestamps and stream time bases are passed
-  through unchanged; copied streams are rescaled to the muxer's time base.
+  through unchanged (shifted by `--start` so trimmed output starts near zero);
+  copied streams are trimmed to the window and rescaled to the muxer's time base.
 - **Failure safety:** output is written to `.<name>.<pid>.partial.<ext>` and
   renamed only after a successful trailer, so a crash never leaves a truncated
   file.

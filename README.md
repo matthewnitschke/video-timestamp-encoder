@@ -11,6 +11,29 @@ pnpm dev
 open http://localhost:3000
 ```
 
+## Workflow: Trim → Convert → Concatenate
+
+1. **Trim** — pick a folder and mark what to change. Mark a kept range with two
+   trim points (`T`, drag the timeline markers, or `←`/`→` to nudge the selected
+   point by one frame) and/or mark whole files for deletion (`D` or **Delete**).
+   Marks are saved automatically to `<folder>/.trim-state.json`; nothing touches
+   the video files yet.
+2. **Convert** — press **Process** on a folder. Convert handles every pending
+   item for that folder through the job queue:
+   - Files marked for deletion are deleted.
+   - Marked trims are applied while converting the file to `.mp4` and burning
+     the date overlay in **one encode pass** (no intermediate MP4 or separate
+     trim re-encode). Already-burned clips that only need a trim keep their
+     existing pixels (`--no-overlay`). Source files are deleted only after the
+     new `.mp4` is fully written, and trim marks are cleared on success.
+   - Unburned `.mov` files without trim marks are converted to `.mp4` and
+     stamped in that same single pass, replacing the `.mov` once complete.
+
+   **Stop** (or `POST /stop`) aborts in-flight encodes and drops queued jobs;
+   partial outputs are removed and sources plus trim marks are left untouched
+   so you can adjust marks and run Convert again. Concatenation (`Concatenate`)
+   then merges the folder's `burned=1` `.mp4` files in filename order.
+
 ## Tuning CPU-only servers
 
 The overlay re-encodes every video, so `PARALLEL_JOBS` is the main speed lever.

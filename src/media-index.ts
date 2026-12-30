@@ -3,13 +3,14 @@ import { readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { Logger } from 'tslog'
 import {
-  cachedBurnedOverlay,
   getAttributeRevision,
   hasBurnedMetadata,
   hasBurnedOverlay,
   pruneTags,
 } from './file-attributes.ts'
 import { VIDEO_MIME_TYPES } from './trim.ts'
+import { outputPathFor, planFileAction, type ConvertJob } from './convert.ts'
+import { getTrimStateRevision, readTrimState, type TrimState } from './trim-state.ts'
 
 const log = new Logger({ name: 'media-index' })
 const WATCH_DEBOUNCE_MS = 300
@@ -162,26 +163,78 @@ export class MediaIndex {
     return result
   }
 
-  /** Convertible .mov files under `folder` (recursive), or all when omitted. */
-  async convertibleInFolder(folder?: string): Promise<Set<string>> {
-    const candidates = this.entries(folder).filter((f) => f.ext === '.mov')
-    const result = new Set<string>()
-    await Promise.all(
-      candidates.map(async (f) => {
-        if (!(await hasBurnedOverlay(f.path))) result.add(f.path)
-      }),
-    )
-    return result
+  /** Folder holding the .trim-state.json that governs an indexed file. */
+  private trimDirFor(file: IndexedFile): string {
+    return file.folder ? path.join(this.dir, file.folder) : this.dir
   }
 
-  /** Cached-only count of convertible .mov files for status reporting. */
-  convertibleCount(): number {
-    let count = 0
-    for (const f of this.files.values()) {
-      if (f.isTemporary || f.ext !== '.mov') continue
-      if (!cachedBurnedOverlay(f.path)) count++
-    }
-    return count
+  /**
+   * Convert jobs for `folder` (or all folders when omitted): files marked for
+   * deletion, plus unburned .mov and trim-marked videos to convert/trim/stamp.
+   */
+  async convertJobsInFolder(folder?: string): Promise<ConvertJob[]> {
+    return this.planConvertJobs(this.entries(folder))
+  }
+
+  /** Shared planner used by both the /process route and summary counts. */
+  private async planConvertJobs(files: IndexedFile[]): Promise<ConvertJob[]> {
+    const candidates = files
+      .filter((f) => f.isVideo)
+      .sort((a, b) => compareByPath(a.relative, b.relative))
+
+    const trimStates = new Map<string, TrimState>()
+    await Promise.all(
+      Array.from(new Set(candidates.map((f) => this.trimDirFor(f)))).map(async (dir) => {
+        trimStates.set(dir, await readTrimState(dir))
+      }),
+    )
+
+    const planned = await Promise.all(
+      candidates.map(async (f): Promise<ConvertJob | null> => {
+        const targetDir = this.trimDirFor(f)
+        const trimKey = f.relativeToFolder
+        const entry = trimStates.get(targetDir)?.files[trimKey]
+        const action = planFileAction(
+          entry,
+          entry?.deleted ? true : await hasBurnedOverlay(f.path),
+          f.ext,
+        )
+        if (!action) return null
+
+        if (action.kind === 'delete') {
+          return { kind: 'delete', filePath: f.path, targetDir, trimKey }
+        }
+
+        return {
+          kind: 'convert',
+          filePath: f.path,
+          targetDir,
+          trimKey,
+          trim: action.trim,
+          overlay: action.overlay,
+        }
+      }),
+    )
+    const jobs = planned.filter((job): job is ConvertJob => job !== null)
+
+    // Never clobber an input of another job in the same batch or two jobs
+    // that would write to the same output path.
+    const inputs = new Set(jobs.map((job) => path.resolve(job.filePath)))
+    const outputs = new Set<string>()
+    return jobs.filter((job) => {
+      if (job.kind !== 'convert') return true
+      const input = path.resolve(job.filePath)
+      const output = path.resolve(outputPathFor(job.filePath))
+      if (output !== input && (inputs.has(output) || outputs.has(output))) {
+        log.warn('skipping job because its output path is also a queued input or output', {
+          filePath: job.filePath,
+          output,
+        })
+        return false
+      }
+      outputs.add(output)
+      return true
+    })
   }
 
   /** Direct-child .mp4 files with burned=1 metadata, sorted by name. */
@@ -206,9 +259,9 @@ export class MediaIndex {
       .sort(compareByPath)
   }
 
-  /** Memoized folder counts for the shared dropdown, recomputed only when the index or cached attributes change. */
+  /** Memoized folder counts for the shared dropdown, recomputed only when the index, cached attributes, or trim marks change. */
   async summary(): Promise<FolderSummary> {
-    const revision = `${this.revision}:${getAttributeRevision()}`
+    const revision = `${this.revision}:${getAttributeRevision()}:${getTrimStateRevision()}`
     if (this.cachedSummary?.revision === revision) return this.cachedSummary
     if (!this.summaryPending || this.summaryPendingRevision !== revision) {
       this.summaryPendingRevision = revision
@@ -226,17 +279,14 @@ export class MediaIndex {
 
   private async computeSummary(revision: string): Promise<FolderSummary> {
     const all = this.entries()
-    const burned = new Map<string, boolean>()
+    const jobs = await this.planConvertJobs(all)
+
+    const concatBurned = new Map<string, boolean>()
     await Promise.all(
       all
-        .filter((f) => f.ext === '.mov' || f.ext === '.mp4')
+        .filter((f) => f.ext === '.mp4')
         .map(async (f) => {
-          burned.set(
-            f.path,
-            f.ext === '.mp4'
-              ? await hasBurnedMetadata(f.path)
-              : await hasBurnedOverlay(f.path),
-          )
+          concatBurned.set(f.path, await hasBurnedMetadata(f.path))
         }),
     )
 
@@ -246,19 +296,20 @@ export class MediaIndex {
     const trimFiles: Record<string, string[]> = {}
     let rootCount = 0
 
+    for (const job of jobs) {
+      const parts = path.relative(this.dir, job.filePath).split(path.sep)
+      const folder = parts.length > 1 ? parts[0]! : ''
+      if (folder) counts[folder] = (counts[folder] ?? 0) + 1
+      else rootCount++
+    }
+
     for (const f of all) {
-      if (f.folder) {
-        if (f.ext === '.mov' && !burned.get(f.path)) {
-          counts[f.folder] = (counts[f.folder] ?? 0) + 1
-        }
-        if (f.ext === '.mp4' && !f.relativeToFolder.includes('/') && burned.get(f.path)) {
-          concatCounts[f.folder] = (concatCounts[f.folder] ?? 0) + 1
-        }
-        if (f.isVideo) {
-          videoCounts[f.folder] = (videoCounts[f.folder] ?? 0) + 1
-        }
-      } else if (f.ext === '.mov' && !burned.get(f.path)) {
-        rootCount++
+      if (!f.folder) continue
+      if (f.ext === '.mp4' && !f.relativeToFolder.includes('/') && concatBurned.get(f.path)) {
+        concatCounts[f.folder] = (concatCounts[f.folder] ?? 0) + 1
+      }
+      if (f.isVideo) {
+        videoCounts[f.folder] = (videoCounts[f.folder] ?? 0) + 1
       }
     }
 

@@ -1,19 +1,17 @@
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import path from 'node:path';
-import { convertToMp4 } from './convert.ts';
+import { describeConvertJob, runConvertJob, type ConvertJob } from './convert.ts';
 import { readFile, stat } from 'node:fs/promises'
 import { createReadStream, readFileSync } from 'node:fs'
 import { Readable } from 'node:stream'
 import { streamSSE } from 'hono/streaming';
-import { burnOverlay } from './burn-overlay.ts';
 import { concatenateFolder, DEFAULT_OUTPUT } from './concatenate.ts';
 import { VIDEO_MIME_TYPES } from './trim.ts';
 import { ProcessQueue } from './process-queue.ts';
 import { MediaIndex } from './media-index.ts';
 import { readTrimState, updateTrimFile, type TrimFileState } from './trim-state.ts';
 import { getSettings, updateSettings } from './settings.ts';
-import { processTrimJob, deleteVideoFile, type TrimApplyJob } from './trim-apply.ts';
 import { Logger } from 'tslog';
 
 const log = new Logger({ name: 'server' });
@@ -66,10 +64,9 @@ function outputName(value?: string): string | undefined {
 
 type ConcatenationJob = { folder: string; output: string }
 
-const processQueue = new ProcessQueue<string>(
-  async (file, signal) => {
-    const newFile = await convertToMp4(file, signal);
-    await burnOverlay(newFile, signal);
+const processQueue = new ProcessQueue<ConvertJob>(
+  async (job, signal) => {
+    await runConvertJob(job, signal);
   },
   getSettings().parallelJobs,
 )
@@ -78,12 +75,6 @@ const concatenationQueue = new ProcessQueue<ConcatenationJob>(
     await concatenateFolder(job.folder, signal, job.output)
   },
   1,
-)
-const trimApplyQueue = new ProcessQueue<TrimApplyJob>(
-  async (job, signal) => {
-    await processTrimJob(job, signal)
-  },
-  getSettings().parallelJobs,
 )
 const mediaIndex = new MediaIndex(DIR);
 
@@ -119,10 +110,17 @@ app.get('/', (c) => {
 
 app.post('/process', async (c) => {
   const folder = c.req.query('folder') || undefined
-  const files = await mediaIndex.convertibleInFolder(folder)
-  processQueue.add(...files)
+  const jobs = await mediaIndex.convertJobsInFolder(folder)
+  const busy = new Set(
+    [...processQueue.queuedItems, ...processQueue.activeItems.map((a) => a.item)].map(
+      (job) => job.filePath,
+    ),
+  )
+  const fresh = jobs.filter((job) => !busy.has(job.filePath))
 
-  return c.text('ok');
+  void processQueue.add(...fresh).catch(() => {})
+
+  return c.json({ ok: true, queued: fresh.length })
 })
 
 app.post('/concatenate', async (c) => {
@@ -214,85 +212,6 @@ app.post('/trim-state', async (c) => {
   return c.json(await updateTrimFile(targetDir, body.file, patch))
 })
 
-/** Resolve a trim-state relative file path to an absolute path inside `targetDir`. */
-function resolveTrimFilePath(targetDir: string, file: string): string | undefined {
-  const resolved = path.join(targetDir, ...file.split('/'))
-  if (!resolved.startsWith(path.resolve(targetDir) + path.sep)) return undefined
-  return resolved
-}
-
-app.post('/trim-apply', async (c) => {
-  const month = c.req.query('month')
-  const targetDir = month ? folderPath(month) : undefined
-  if (!month || !targetDir) {
-    return c.json({ ok: false, message: 'Invalid month' }, 400)
-  }
-
-  const state = await readTrimState(targetDir)
-  const videoFiles = new Set(mediaIndex.videoFilesInFolder(month))
-
-  const toDelete: Array<{ file: string; filePath: string }> = []
-  const toTrim: TrimApplyJob[] = []
-
-  for (const [file, entry] of Object.entries(state.files)) {
-    if (!videoFiles.has(file)) continue
-    const filePath = resolveTrimFilePath(targetDir, file)
-    if (!filePath) continue
-
-    if (entry.deleted) {
-      toDelete.push({ file, filePath })
-    } else if (entry.trimPoints && entry.trimPoints.length === 2) {
-      toTrim.push({
-        targetDir,
-        month,
-        file,
-        filePath,
-        start: entry.trimPoints[0],
-        end: entry.trimPoints[1],
-      })
-    }
-  }
-
-  if (toDelete.length === 0 && toTrim.length === 0) {
-    return c.json({ ok: true, deleted: 0, queued: 0, message: 'Nothing to apply' })
-  }
-
-  // Perform deletions immediately — they're fast (just unlink).
-  let deleted = 0
-  const deleteErrors: string[] = []
-  for (const { file, filePath } of toDelete) {
-    try {
-      await deleteVideoFile(filePath)
-      await updateTrimFile(targetDir, file, { deleted: false })
-      deleted++
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      log.error('failed to delete file', { filePath, message })
-      deleteErrors.push(`${file}: ${message}`)
-    }
-  }
-
-  // Queue trim jobs to run in parallel via the worker pool.
-  if (toTrim.length > 0) {
-    void Promise.all(
-      toTrim.map((job) =>
-        trimApplyQueue.add(job).catch((error) => {
-          if (error instanceof Error && error.name === 'AbortError') return
-          log.error('trim job failed', { file: job.file, message: error instanceof Error ? error.message : String(error) })
-        }),
-      ),
-    )
-  }
-
-  return c.json({
-    ok: true,
-    deleted,
-    queued: toTrim.length,
-    processingFiles: [...new Set([...toDelete.map(d => d.file), ...toTrim.map(t => t.file)])],
-    deleteErrors: deleteErrors.length > 0 ? deleteErrors : undefined,
-  })
-})
-
 app.get('/trim-media', async (c) => {
   const month = c.req.query('month')
   const file = c.req.query('file')
@@ -363,8 +282,7 @@ app.get('/trim-media', async (c) => {
 app.post('/stop', async (c) => {
   processQueue.cancel()
   concatenationQueue.cancel()
-  trimApplyQueue.cancel()
-  await Promise.all([processQueue.onIdle(), concatenationQueue.onIdle(), trimApplyQueue.onIdle()])
+  await Promise.all([processQueue.onIdle(), concatenationQueue.onIdle()])
 
   return c.text('ok');
 })
@@ -378,23 +296,27 @@ app.post('/settings', async (c) => {
   const settings = updateSettings(body)
 
   processQueue.setConcurrency(settings.parallelJobs)
-  trimApplyQueue.setConcurrency(settings.parallelJobs)
 
   return c.json(settings)
 })
 
 async function buildStatus() {
+  const summary = await mediaIndex.summary()
+  const convertibleFilesCount =
+    summary.rootCount + Object.values(summary.counts).reduce((total, n) => total + n, 0)
+
   return {
     buildCommit: BUILD_COMMIT,
     buildDate: BUILD_DATE,
     queueSize: processQueue.size,
     parallelJobs: processQueue.concurrency,
     activeWorkers: processQueue.workerCount,
-    convertibleFilesCount: mediaIndex.convertibleCount(),
-    folders: await mediaIndex.summary(),
+    convertibleFilesCount,
+    folders: summary,
     settings: getSettings(),
     activeJobs: processQueue.activeItems.map((a) => ({
-      file: path.basename(a.item),
+      file: path.basename(a.item.filePath),
+      action: describeConvertJob(a.item),
       startedAt: a.startedAt.toString(),
     })),
     memory: readMemory(),
@@ -403,13 +325,6 @@ async function buildStatus() {
     activeConcatenations: concatenationQueue.activeItems.map((a) => ({
       folder: path.basename(a.item.folder) || a.item.folder,
       output: a.item.output,
-      startedAt: a.startedAt.toString(),
-    })),
-    trimApplyQueueSize: trimApplyQueue.size,
-    trimApplyProgress: trimApplyQueue.progress,
-    activeTrimApplies: trimApplyQueue.activeItems.map((a) => ({
-      file: path.basename(a.item.filePath),
-      month: a.item.month,
       startedAt: a.startedAt.toString(),
     })),
   }

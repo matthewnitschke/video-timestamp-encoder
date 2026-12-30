@@ -46,32 +46,47 @@ fn run() -> Result<()> {
         ffmpeg::log::set_level(ffmpeg::log::Level::Error);
     }
 
-    let date = match &options.date {
-        Some(text) => date::parse(text).map_err(|error| anyhow::anyhow!(error))?,
-        None => {
-            let filename = options
-                .input
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            date::from_filename(&filename).with_context(|| {
-                format!(
-                    "could not infer a date from {filename:?}; pass --date MM/DD/YYYY"
-                )
-            })?
-        }
+    let date_text = if options.no_overlay {
+        None
+    } else {
+        let date = match &options.date {
+            Some(text) => date::parse(text).map_err(|error| anyhow::anyhow!(error))?,
+            None => {
+                let filename = options
+                    .input
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                date::from_filename(&filename).with_context(|| {
+                    format!(
+                        "could not infer a date from {filename:?}; pass --date MM/DD/YYYY"
+                    )
+                })?
+            }
+        };
+        Some(date.text())
     };
 
     if !options.quiet {
-        println!(
-            "Burning {} into {} -> {}",
-            date.text(),
-            options.input.display(),
-            options.output.display()
-        );
+        match &date_text {
+            Some(text) => println!(
+                "Burning {} into {} -> {}",
+                text,
+                options.input.display(),
+                options.output.display()
+            ),
+            None => println!(
+                "Processing {} -> {} (no overlay)",
+                options.input.display(),
+                options.output.display()
+            ),
+        }
+        if let (Some(start), Some(end)) = (options.start, options.end) {
+            println!("Trimming [{start:.3}s, {end:.3}s)");
+        }
     }
 
-    let report = transcode::run(&options, &date.text())?;
+    let report = transcode::run(&options, date_text.as_deref().unwrap_or(""))?;
 
     if !options.quiet {
         println!();

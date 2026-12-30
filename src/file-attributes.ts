@@ -55,6 +55,16 @@ export function invalidateTags(filePath: string): void {
   cache.delete(filePath)
 }
 
+/** Record `burned=1` for a freshly written file under its current fingerprint. */
+export async function markBurned(filePath: string): Promise<void> {
+  const key = await fingerprint(filePath)
+  if (key === undefined) {
+    invalidateTags(filePath)
+    return
+  }
+  setCachedTags(filePath, { burned: '1' }, key)
+}
+
 /** Drop cached attributes for files that no longer exist in the index. */
 export function pruneTags(keep: ReadonlySet<string>): void {
   let changed = false
