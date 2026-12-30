@@ -4,7 +4,8 @@ import path from 'node:path'
 /** Per-folder JSON state. Keys are file paths relative to the folder (as used by /trim-files). */
 export type TrimFileState = {
   deleted?: boolean
-  // Future per-file data (e.g. trim points) lives alongside `deleted`.
+  /** Up to two playback timestamps (seconds), in ascending order: start and end of the kept range. */
+  trimPoints?: number[]
 }
 
 export type TrimState = {
@@ -22,6 +23,15 @@ function emptyState(): TrimState {
   return { version: 1, files: {} }
 }
 
+function parseTrimPoints(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const points = value
+    .filter((point): point is number => typeof point === 'number' && Number.isFinite(point) && point >= 0)
+    .sort((a, b) => a - b)
+    .slice(0, 2)
+  return points.length ? points : undefined
+}
+
 function parseState(raw: string): TrimState {
   try {
     const parsed: unknown = JSON.parse(raw)
@@ -31,7 +41,12 @@ function parseState(raw: string): TrimState {
     if (rawFiles && typeof rawFiles === 'object' && !Array.isArray(rawFiles)) {
       for (const [file, value] of Object.entries(rawFiles)) {
         if (value && typeof value === 'object' && !Array.isArray(value)) {
-          files[file] = { ...(value as Record<string, unknown>), deleted: (value as { deleted?: unknown }).deleted === true }
+          const entry: TrimFileState = {
+            deleted: (value as { deleted?: unknown }).deleted === true,
+          }
+          const trimPoints = parseTrimPoints((value as { trimPoints?: unknown }).trimPoints)
+          if (trimPoints) entry.trimPoints = trimPoints
+          files[file] = entry
         }
       }
     }
@@ -70,6 +85,7 @@ export async function updateTrimFile(
   return withFolderLock(folderDir, async () => {
     const state = await readTrimState(folderDir)
     const next: TrimFileState = { ...state.files[file], ...patch }
+    if (patch.trimPoints && patch.trimPoints.length === 0) delete next.trimPoints
     if (next.deleted || Object.keys(next).some((key) => key !== 'deleted')) {
       state.files[file] = next
     } else {

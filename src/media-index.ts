@@ -206,7 +206,7 @@ export class MediaIndex {
       .sort(compareByPath)
   }
 
-  /** Memoized view of all three dropdowns, recomputed only when the index or cached attributes change. */
+  /** Memoized folder counts for the shared dropdown, recomputed only when the index or cached attributes change. */
   async summary(): Promise<FolderSummary> {
     const revision = `${this.revision}:${getAttributeRevision()}`
     if (this.cachedSummary?.revision === revision) return this.cachedSummary

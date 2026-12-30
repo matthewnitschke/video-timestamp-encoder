@@ -5,87 +5,282 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Home Videos Processor</title>
   <style>
-    body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2rem; max-width: 48rem; }
-    pre { white-space: pre-wrap; margin: 0; }
-    fieldset { margin-top: 1.5rem; }
-    label { display: grid; gap: 0.25rem; margin: 0.75rem 0; }
-    input { font: inherit; padding: 0.25rem 0.4rem; }
-    small { display: block; color: #555; font-size: 12px; line-height: 1.4; font-weight: normal; }
-    .row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.75rem; flex-wrap: wrap; }
-    .muted { color: #555; }
-    .controls { display: flex; gap: 0.5rem; margin: 0.5rem 0; }
-    button { font: inherit; padding: 0.35rem 0.75rem; }
-    button:disabled { opacity: 0.5; }
-    select { font: inherit; padding: 0.35rem 0.4rem; }
+    :root {
+      --header-height: 3.25rem;
+      --tabs-height: 2.5rem;
+      --pad: 1rem;
+      --border: #ddd;
+      --accent: #4a90d9;
+      --muted: #555;
+    }
 
-    .summary {
-      margin: 0.75rem 0;
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    html { height: 100%; }
+    body {
+      font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      height: 100%;
+      margin: 0;
+      display: grid;
+      grid-template-rows: var(--header-height) var(--tabs-height) minmax(0, 1fr);
+      overflow: hidden;
+      color: #111;
+      background: #fff;
+    }
+
+    .app-header {
+      height: var(--header-height);
       display: flex;
-      flex-wrap: wrap;
-      gap: 0.25rem 1.5rem;
-      align-items: baseline;
+      align-items: center;
+      gap: 0.25rem 1.25rem;
+      padding: 0 var(--pad);
+      background: #fafafa;
+      border-bottom: 1px solid var(--border);
+      overflow: hidden;
     }
-    .summary .label { color: #555; }
+    .app-header h1 { font-size: 1rem; font-weight: 600; margin: 0; white-space: nowrap; }
+    .build-info {
+      flex: 1;
+      min-width: 0;
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .summary { display: flex; flex-wrap: wrap; gap: 0.25rem 1.5rem; align-items: baseline; margin: 0; }
+    .app-header .summary { flex: none; flex-wrap: nowrap; white-space: nowrap; gap: 0.25rem 1rem; }
+    .summary .label { color: var(--muted); }
     .mem-row { display: contents; }
-    @media (max-width: 40rem) {
-      .mem-row { width: 100%; margin-top: 0.25rem; }
-    }
+    .stat { white-space: nowrap; }
 
-    .jobs { margin-top: 1rem; }
-    .jobs h2 { font: 600 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0 0 0.5rem; color: #333; }
+    .tabs {
+      height: var(--tabs-height);
+      display: flex;
+      align-items: stretch;
+      padding: 0 var(--pad);
+      background: #f5f7f9;
+      overflow: hidden;
+    }
+    .tab-buttons { display: flex; align-items: stretch; flex: none; }
+    .tab-btn {
+      font: inherit;
+      padding: 0 1.1rem;
+      background: none;
+      border: none;
+      border-bottom: 2px solid var(--border);
+      color: var(--muted);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .tab-btn:hover { color: #222; }
+    .tab-btn.active { color: #000; border-bottom-color: var(--accent); font-weight: 600; }
+    #folder-select { align-self: center; margin-left: auto; flex: 0 1 22rem; min-width: 0; }
+
+    .tab-panel { display: none; min-width: 0; min-height: 0; overflow: hidden; }
+    .tab-panel.active { display: flex; flex-direction: column; padding: 0.75rem var(--pad) var(--pad); }
+
+    .muted { color: var(--muted); }
+    .empty { color: #888; font-style: italic; }
+    .error { color: #b00020; }
+
+    .controls { display: flex; gap: 0.5rem; align-items: center; margin: 0; flex: none; flex-wrap: wrap; }
+    button, select, input { font: inherit; }
+    button { padding: 0.35rem 0.75rem; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    select, input { padding: 0.35rem 0.4rem; }
+    input[type="number"] { width: 5rem; }
+    input[type="text"] { min-width: 10rem; }
+    small { display: block; color: var(--muted); font-size: 12px; line-height: 1.4; font-weight: normal; }
+    code { font-size: 0.9em; }
+    .row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.6rem; flex-wrap: wrap; }
+
+    .jobs {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      padding: 0.6rem 0.75rem;
+    }
+    .jobs h2 {
+      font: 600 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+      margin: 0 0 0.5rem;
+      color: #333;
+      flex: none;
+    }
+    #jobs-list, #concat-jobs-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
     .job {
       display: grid;
-      grid-template-columns: 1fr auto;
+      grid-template-columns: minmax(0, 1fr) auto;
       gap: 0.5rem 1rem;
       padding: 0.4rem 0.5rem;
-      border-left: 3px solid #4a90d9;
+      border-left: 3px solid var(--accent);
       background: #f7f9fb;
       margin-bottom: 0.4rem;
       align-items: baseline;
     }
+    .job:last-child { margin-bottom: 0; }
     .job .file { overflow-wrap: anywhere; min-width: 0; }
     .job .elapsed { color: #333; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-    .empty { color: #888; font-style: italic; }
-    .error { color: #b00020; }
-
-    .tabs { display: flex; gap: 0; border-bottom: 2px solid #ddd; margin: 1rem 0 0; }
-    .tab-btn {
-      font: inherit; padding: 0.5rem 1rem; background: none; border: none;
-      border-bottom: 2px solid transparent; margin-bottom: -2px;
-      color: #555; cursor: pointer;
+    /* Convert tab: toolbar, scrollable jobs, settings */
+    #tab-convert.active {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr) auto;
+      grid-template-areas:
+        "queue controls"
+        "jobs jobs"
+        "settings settings";
+      gap: 0.75rem 1.5rem;
+      overflow-y: auto;
     }
-    .tab-btn:hover { color: #222; }
-    .tab-btn.active { color: #000; border-bottom-color: #4a90d9; font-weight: 600; }
-    .tab-panel { display: none; }
-    .tab-panel.active { display: block; }
-    .trim-layout { display: flex; gap: 1.5rem; align-items: flex-start; }
-    .trim-layout > * { min-width: 0; }
-    #trim-files-list { flex: 0 1 22rem; margin: 0.5rem 0; padding-left: 1.5rem; overflow-wrap: anywhere; }
+    #tab-convert > .summary { grid-area: queue; align-self: center; }
+    #tab-convert > .controls { grid-area: controls; justify-content: flex-end; }
+    #tab-convert > .jobs { grid-area: jobs; }
+    #tab-convert > fieldset { grid-area: settings; }
+
+    fieldset { border: 1px solid var(--border); border-radius: 3px; padding: 0.6rem 0.85rem 0.85rem; margin: 0; min-width: 0; }
+    legend { font-weight: 600; padding: 0 0.35rem; }
+    fieldset > p { margin: 0 0 0.4rem; }
+    label { display: grid; gap: 0.25rem; margin: 0.5rem 0; }
+
+    /* Trim tab: controls/status fixed, file list and video preview split remaining space */
+    #tab-trim > .controls { margin-bottom: 0.5rem; }
+    .trim-toolbar { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.5rem; flex: none; }
+    .trim-toolbar #trim-status { margin: 0; flex: 1; min-width: 0; }
+    #trim-apply { flex: none; }
+    #trim-apply.marked { color: var(--accent); border-color: var(--accent); font-weight: 600; }
+    #trim-apply.applying { color: #b45f06; border-color: #b45f06; }
+    .trim-layout {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(12rem, 22rem) minmax(0, 1fr);
+      gap: 1.25rem;
+    }
+    .trim-files {
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 0.5rem 0.5rem 0.5rem 1.5rem;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      overflow-wrap: anywhere;
+    }
+    #trim-files-list { margin: 0; }
     #trim-files-list a.active { font-weight: 600; }
     #trim-files-list a.deleted { text-decoration: line-through; color: #888; }
-    .trim-preview { flex: 1; }
-    .trim-preview video { display: block; width: 100%; max-height: 70vh; background: #000; }
-    #trim-delete { margin-top: 0.75rem; }
+    #trim-files-list a.trimmed { color: var(--accent); }
+    #trim-files-list a.trimmed::after { content: ' ✂'; }
+    #trim-files-list a.processing {
+      pointer-events: none;
+      opacity: 0.65;
+      color: var(--accent);
+    }
+    #trim-files-list a.processing::before {
+      content: '';
+      display: inline-block;
+      width: 0.7em;
+      height: 0.7em;
+      margin-right: 0.35em;
+      border: 2px solid currentColor;
+      border-top-color: transparent;
+      border-radius: 50%;
+      animation: trim-spin 0.7s linear infinite;
+      vertical-align: -0.05em;
+    }
+    @keyframes trim-spin {
+      to { transform: rotate(360deg); }
+    }
+    .trim-preview { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+    .trim-preview video { width: 100%; flex: 1; min-height: 0; object-fit: contain; background: #000; }
+    .trim-timeline { flex: none; margin-top: 0.5rem; }
+    .trim-timeline-track {
+      position: relative;
+      height: 1.25rem;
+      background: #eee;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      cursor: pointer;
+      overflow: hidden;
+    }
+    .trim-timeline-range { position: absolute; top: 0; bottom: 0; background: rgba(74, 144, 217, 0.3); }
+    .trim-timeline-marker {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 12px;
+      margin-left: -6px;
+      cursor: ew-resize;
+      touch-action: none;
+    }
+    .trim-timeline-marker::after {
+      content: '';
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 5px;
+      width: 2px;
+      background: var(--accent);
+    }
+    .trim-timeline-marker::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 2px;
+      border-left: 4px solid transparent;
+      border-right: 4px solid transparent;
+      border-top: 6px solid var(--accent);
+    }
+    .trim-timeline-marker.selected::after { background: #ff8a00; width: 3px; left: 5px; box-shadow: 0 0 0 1px #fff; }
+    .trim-timeline-marker.selected::before { border-top-color: #ff8a00; }
+    .trim-timeline-playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: #333; pointer-events: none; }
+    .trim-actions { flex: none; display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-top: 0.5rem; }
+    #trim-point.marked { color: var(--accent); border-color: var(--accent); }
     #trim-delete.marked { color: #b00020; border-color: #b00020; }
+    #trim-points-info { flex: 1; text-align: right; white-space: nowrap; }
+
+    /* Concatenate tab: controls fixed, concatenation jobs fill and scroll */
+    #tab-concatenate > p:first-of-type { margin: 0 0 0.75rem; }
+    #tab-concatenate > .controls { margin-bottom: 0.5rem; }
+    #concat-status { margin: 0 0 0.5rem; flex: none; min-height: 1.5em; }
+
+    @media (max-width: 48rem) {
+      #tab-convert.active {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-areas: "queue" "controls" "jobs" "settings";
+      }
+      #tab-convert > .controls { justify-content: flex-start; }
+      .trim-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(6rem, 1fr) minmax(8rem, 1.5fr); }
+    }
+    @media (max-width: 40rem) {
+      .build-info { display: none; }
+    }
   </style>
 </head>
 <body>
-  <h1>Home Videos Processor</h1>
-  <p id="build-info" class="muted"></p>
+  <header class="app-header">
+    <h1>Home Videos Processor</h1>
+    <span id="build-info" class="build-info muted"></span>
+    <div class="summary" id="summary">
+      <span id="mem-row" class="mem-row">
+        <span class="stat"><span class="label">Container:</span> <span id="sum-rss">—</span></span>
+        <span class="stat"><span class="label">System:</span> <span id="sum-mem">—</span></span>
+      </span>
+    </div>
+  </header>
 
-  <div class="summary" id="summary">
-    <span id="mem-row" class="mem-row">
-      <span class="label">Container:</span> <span id="sum-rss">—</span>
-      <span class="label">System:</span> <span id="sum-mem">—</span>
-    </span>
+  <div class="tabs">
+    <nav class="tab-buttons" role="tablist">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="convert">Convert</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="trim">Trim</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="concatenate">Concatenate</button>
+    </nav>
+    <select id="folder-select" disabled aria-label="Select folder"></select>
   </div>
-
-  <nav class="tabs" role="tablist">
-    <button class="tab-btn active" role="tab" aria-selected="true" data-tab="convert">Convert</button>
-    <button class="tab-btn" role="tab" aria-selected="false" data-tab="trim">Trim</button>
-    <button class="tab-btn" role="tab" aria-selected="false" data-tab="concatenate">Concatenate</button>
-  </nav>
 
   <div class="tab-panel active" id="tab-convert" role="tabpanel">
     <div class="summary">
@@ -93,7 +288,6 @@
     </div>
 
     <div class="controls">
-      <select id="folder-select" disabled></select>
       <button id="process" disabled>Process</button>
       <button id="stop" disabled>Stop</button>
     </div>
@@ -122,19 +316,31 @@
   </div>
 
   <div class="tab-panel" id="tab-trim" role="tabpanel">
-    <div class="controls">
-      <select id="trim-month-select" disabled>
-        <option value="">Select a month</option>
-      </select>
+    <div class="trim-toolbar">
+      <p id="trim-status" class="muted">Select a month to see its video files.</p>
+      <button id="trim-apply" disabled>Apply</button>
     </div>
 
-    <p id="trim-status" class="muted">Select a month to see its video files.</p>
-
     <div class="trim-layout">
-      <ul id="trim-files-list"></ul>
+      <div class="trim-files">
+        <ul id="trim-files-list"></ul>
+      </div>
       <div class="trim-preview">
         <video id="trim-video" controls preload="none" hidden></video>
-        <button id="trim-delete" aria-pressed="false" hidden>Delete</button>
+        <div class="trim-timeline" id="trim-timeline" hidden>
+          <div class="trim-timeline-track" id="trim-timeline-track" aria-label="Video timeline, click to seek">
+            <div class="trim-timeline-range" id="trim-timeline-range" hidden></div>
+            <div class="trim-timeline-marker start" id="trim-start-marker" data-index="0" hidden></div>
+            <div class="trim-timeline-marker end" id="trim-end-marker" data-index="1" hidden></div>
+            <div class="trim-timeline-playhead" id="trim-playhead"></div>
+          </div>
+        </div>
+        <div class="trim-actions" id="trim-actions" hidden>
+          <button id="trim-point">Add start point (T)</button>
+          <button id="trim-point-delete" hidden>Delete point</button>
+          <button id="trim-delete" aria-pressed="false">Delete</button>
+          <span id="trim-points-info" class="muted"></span>
+        </div>
       </div>
     </div>
   </div>
@@ -143,8 +349,7 @@
     <p class="muted">Merges the <code>.mp4</code> clips directly inside the selected folder into the output file, sorted by filename, with chapters named after each clip.</p>
 
     <div class="controls">
-      <select id="concat-folder-select" disabled></select>
-      <input id="concat-output" type="text" value="merged.mkv" spellcheck="false" aria-label="Output file name">
+      <input id="concat-output" type="text" placeholder="merged.mkv" spellcheck="false" aria-label="Output file name">
       <button id="concatenate" disabled>Concatenate</button>
     </div>
 
@@ -163,13 +368,22 @@
     const processButton = document.getElementById('process')
     const stopButton = document.getElementById('stop')
     const folderSelect = document.getElementById('folder-select')
-    const trimMonthSelect = document.getElementById('trim-month-select')
     const trimFilesList = document.getElementById('trim-files-list')
     const trimStatus = document.getElementById('trim-status')
     const trimVideo = document.getElementById('trim-video')
+    const trimTimeline = document.getElementById('trim-timeline')
+    const trimTimelineTrack = document.getElementById('trim-timeline-track')
+    const trimTimelineRange = document.getElementById('trim-timeline-range')
+    const trimStartMarker = document.getElementById('trim-start-marker')
+    const trimEndMarker = document.getElementById('trim-end-marker')
+    const trimPlayhead = document.getElementById('trim-playhead')
+    const trimActions = document.getElementById('trim-actions')
+    const trimPointButton = document.getElementById('trim-point')
+    const trimPointDeleteButton = document.getElementById('trim-point-delete')
+    const trimPointsInfo = document.getElementById('trim-points-info')
     const trimDeleteButton = document.getElementById('trim-delete')
+    const trimApplyButton = document.getElementById('trim-apply')
     const concatenateButton = document.getElementById('concatenate')
-    const concatFolderSelect = document.getElementById('concat-folder-select')
     const concatOutput = document.getElementById('concat-output')
     const concatStatus = document.getElementById('concat-status')
     const concatJobsList = document.getElementById('concat-jobs-list')
@@ -182,17 +396,27 @@
     let stopPending = false
     let concatenatePending = false
     let settingsDirty = false
+    let concatOutputAutoValue = null
+    let activeTab = 'convert'
     let foldersData = { revision: null, folders: [], counts: {}, concatCounts: {}, videoCounts: {}, trimFiles: {}, rootCount: 0 }
     let foldersRevision = null
     let trimState = { version: 1, files: {} }
     let trimStateMonth = ''
     let trimSelectedFile = null
     let trimPending = false
+    let selectedTrimPointIndex = null
+    let trimPointSaveTimer = null
+    let pendingTrimPointSave = null
+    let trimApplyRunning = false
+    let trimApplyProcessingFiles = new Set()
+    const FRAME_STEP_SECONDS = 1 / 30
 
     // Tab switching
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tabId = btn.dataset.tab
+        const leavingTrim = activeTab === 'trim' && tabId !== 'trim'
+        activeTab = tabId
         document.querySelectorAll('.tab-btn').forEach((b) => {
           b.classList.toggle('active', b === btn)
           b.setAttribute('aria-selected', b === btn ? 'true' : 'false')
@@ -200,6 +424,10 @@
         document.querySelectorAll('.tab-panel').forEach((panel) => {
           panel.classList.toggle('active', panel.id === 'tab-' + tabId)
         })
+        renderFolderOptions()
+        if (leavingTrim && !trimVideo.paused) {
+          trimVideo.pause()
+        }
       })
     })
 
@@ -362,7 +590,7 @@
       const isConcatenating = (update.activeConcatenations?.length ?? 0) > 0 ||
         (update.concatenationQueueSize ?? 0) > 0 || concatenatePending
       
-      const selectedFolder = concatFolderSelect.value
+      const selectedFolder = folderSelect.value
       const pending = selectedFolder ? (foldersData.concatCounts?.[selectedFolder] ?? 0) : 0
       
       if (isConcatenating) {
@@ -398,10 +626,39 @@
       if (lastStatus) renderConcatControls(lastStatus)
     }
 
+    function renderFolderOptions() {
+      const countKey = activeTab === 'convert' ? 'counts'
+        : activeTab === 'trim' ? 'videoCounts' : 'concatCounts'
+      const titles = {
+        convert: 'Select folder (convertible files)',
+        trim: 'Select month (video files)',
+        concatenate: 'Select folder (burned clips)',
+      }
+      const counts = foldersData[countKey] ?? {}
+      const previous = folderSelect.value
+      folderSelect.innerHTML = foldersData.folders.map(f =>
+        `<option value="${escapeHtml(f)}">${escapeHtml(f)} (${counts[f] ?? 0})</option>`
+      ).join('')
+      folderSelect.disabled = foldersData.folders.length === 0
+      if (previous && foldersData.folders.includes(previous)) folderSelect.value = previous
+      folderSelect.title = titles[activeTab] ?? ''
+    }
+
     function setFolderValue(folder) {
       folderSelect.value = folder
-      concatFolderSelect.value = folder
-      trimMonthSelect.value = folder
+      updateConcatOutputDefault(folder)
+    }
+
+    function updateConcatOutputDefault(folder) {
+      if (!folder) return
+      const currentValue = concatOutput.value.trim()
+      // Update if empty, showing built-in default, or matching last auto-generated value
+      if (!currentValue || 
+          currentValue === 'merged.mkv' || 
+          currentValue === concatOutputAutoValue) {
+        concatOutput.value = `${folder}.mkv`
+        concatOutputAutoValue = `${folder}.mkv`
+      }
     }
 
     function trimMediaUrl(month, file) {
@@ -412,24 +669,128 @@
       return Boolean(trimState.files?.[file]?.deleted)
     }
 
-    function updateTrimDeleteButton() {
-      const visible = Boolean(trimSelectedFile && trimMonthSelect.value)
-      trimDeleteButton.hidden = !visible
+    function trimPointsFor(file) {
+      return trimState.files?.[file]?.trimPoints ?? []
+    }
+
+    function formatTrimTime(seconds) {
+      const total = Math.max(0, Math.round(seconds))
+      const h = Math.floor(total / 3600)
+      const m = Math.floor((total % 3600) / 60)
+      const s = total % 60
+      const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
+      return h > 0 ? `${h}:${mm}:${String(s).padStart(2, '0')}` : `${mm}:${String(s).padStart(2, '0')}`
+    }
+
+    function renderTrimTimeline() {
+      const duration = trimVideo.duration
+      const visible = !trimVideo.hidden && Number.isFinite(duration) && duration > 0
+      trimTimeline.hidden = !visible
       if (!visible) return
+
+      const pct = (time) => `${Math.max(0, Math.min(100, (time / duration) * 100))}%`
+      const points = trimSelectedFile ? trimPointsFor(trimSelectedFile) : []
+      const [start, end] = points
+
+      trimPlayhead.style.left = pct(trimVideo.currentTime)
+
+      trimStartMarker.hidden = start === undefined
+      trimStartMarker.classList.toggle('selected', selectedTrimPointIndex === 0 && start !== undefined)
+      if (start !== undefined) {
+        trimStartMarker.style.left = pct(start)
+        trimStartMarker.title = `Start ${formatTrimTime(start)}${selectedTrimPointIndex === 0 ? ' (selected)' : ''}`
+      }
+      trimEndMarker.hidden = end === undefined
+      trimEndMarker.classList.toggle('selected', selectedTrimPointIndex === 1 && end !== undefined)
+      if (end !== undefined) {
+        trimEndMarker.style.left = pct(end)
+        trimEndMarker.title = `End ${formatTrimTime(end)}${selectedTrimPointIndex === 1 ? ' (selected)' : ''}`
+      }
+
+      trimTimelineRange.hidden = start === undefined || end === undefined
+      if (start !== undefined && end !== undefined) {
+        trimTimelineRange.style.left = pct(Math.min(start, end))
+        trimTimelineRange.style.width = `${Math.max(0, Math.min(100, (Math.abs(end - start) / duration) * 100))}%`
+      }
+    }
+
+    function countTrimActions() {
+      let deletes = 0
+      let trims = 0
+      for (const [file, entry] of Object.entries(trimState.files ?? {})) {
+        if (entry.deleted) deletes++
+        if (entry.trimPoints && entry.trimPoints.length === 2) trims++
+      }
+      return { deletes, trims }
+    }
+
+    function updateTrimApplyButton() {
+      const month = folderSelect.value
+      const disabled = !month || trimPending || trimStateMonth !== month
+      const { deletes, trims } = countTrimActions()
+      const total = deletes + trims
+      const applying = trimApplyRunning
+      trimApplyButton.disabled = disabled || (total === 0 && !applying)
+      trimApplyButton.classList.toggle('marked', total > 0 && !applying)
+      trimApplyButton.classList.toggle('applying', applying)
+      if (applying) {
+        const active = lastStatus?.activeTrimApplies?.length ?? 0
+        const queued = lastStatus?.trimApplyQueueSize ?? 0
+        const progress = lastStatus?.trimApplyProgress ?? 0
+        trimApplyButton.textContent = active > 0
+          ? `Applying… (${progress}% done, ${active} active, ${queued} queued)`
+          : 'Applying…'
+      } else {
+        const parts = []
+        if (deletes > 0) parts.push(`${deletes} delete${deletes === 1 ? '' : 's'}`)
+        if (trims > 0) parts.push(`${trims} trim${trims === 1 ? '' : 's'}`)
+        trimApplyButton.textContent = parts.length > 0 ? `Apply (${parts.join(', ')})` : 'Apply'
+      }
+    }
+
+    function updateTrimControls() {
+      const visible = Boolean(trimSelectedFile && folderSelect.value)
+      if (visible && selectedTrimPointIndex !== null &&
+          selectedTrimPointIndex >= trimPointsFor(trimSelectedFile).length) {
+        selectedTrimPointIndex = null
+      }
+      renderTrimTimeline()
+      trimActions.hidden = !visible
+      if (!visible) return
+      const points = trimPointsFor(trimSelectedFile)
       const deleted = trimIsDeleted(trimSelectedFile)
+      const disabled = trimPending || trimApplyRunning || trimStateMonth !== folderSelect.value
+      trimPointButton.disabled = disabled || points.length >= 2
+      trimPointButton.classList.toggle('marked', points.length > 0)
+      trimPointButton.textContent = points.length === 0
+        ? 'Add start point (T)'
+        : points.length === 1
+          ? 'Add end point (T)'
+          : '2 points set'
+      const pointLabel = selectedTrimPointIndex === 0 ? 'Start point' : selectedTrimPointIndex === 1 ? 'End point' : null
+      trimPointsInfo.textContent = points.length === 0
+        ? ''
+        : points.length === 1
+          ? `Start ${formatTrimTime(points[0])}${selectedTrimPointIndex === 0 ? ' · selected' : ''}`
+          : `Start ${formatTrimTime(points[0])} · End ${formatTrimTime(points[1])}${pointLabel ? ` · ${pointLabel} selected` : ''}`
+      trimPointDeleteButton.hidden = selectedTrimPointIndex === null
+      trimPointDeleteButton.disabled = disabled || selectedTrimPointIndex === null
+      trimDeleteButton.disabled = disabled
       trimDeleteButton.classList.toggle('marked', deleted)
       trimDeleteButton.setAttribute('aria-pressed', String(deleted))
-      trimDeleteButton.disabled = trimPending || trimStateMonth !== trimMonthSelect.value
+      updateTrimApplyButton()
     }
 
     function clearTrimPreview() {
+      void flushTrimPointSave()
       trimVideo.pause()
       trimVideo.removeAttribute('src')
       trimVideo.load()
       trimVideo.hidden = true
       trimSelectedFile = null
+      selectedTrimPointIndex = null
       trimFilesList.querySelectorAll('a.active').forEach(a => a.classList.remove('active'))
-      updateTrimDeleteButton()
+      updateTrimControls()
     }
 
     async function loadTrimState(month) {
@@ -443,56 +804,66 @@
         const response = await fetch(`/trim-state?${new URLSearchParams({ month })}`)
         if (!response.ok) throw new Error('Load failed')
         const state = await response.json()
-        if (trimMonthSelect.value !== month) return
+        if (folderSelect.value !== month) return
         trimState = state
         trimStateMonth = month
         renderTrimFiles()
       } catch {
-        if (trimMonthSelect.value === month) {
-          trimStatus.textContent = 'Could not load deletion marks'
+        if (folderSelect.value === month) {
+          trimStatus.textContent = 'Could not load trim state'
           trimStatus.className = 'error'
         }
       }
-      updateTrimDeleteButton()
+      updateTrimControls()
     }
 
     function syncTrimState() {
-      const month = trimMonthSelect.value
+      const month = folderSelect.value
       if (month !== trimStateMonth) loadTrimState(month)
     }
 
     function renderTrimFiles(clear = false) {
-      const month = trimMonthSelect.value
+      const month = folderSelect.value
       if (!month) {
         trimFilesList.innerHTML = ''
         clearTrimPreview()
         trimStatus.textContent = 'Select a month to see its video files.'
         trimStatus.className = 'muted'
+        updateTrimApplyButton()
         return
       }
 
       if (clear) clearTrimPreview()
       const files = foldersData.trimFiles?.[month] ?? []
       const markedCount = files.filter(trimIsDeleted).length
+      const trimmedCount = files.filter(file => trimPointsFor(file).length > 0).length
       trimStatus.textContent = `${files.length} video ${files.length === 1 ? 'file' : 'files'}` +
-        (markedCount ? ` · ${markedCount} deleted` : '')
+        (markedCount ? ` · ${markedCount} deleted` : '') +
+        (trimmedCount ? ` · ${trimmedCount} trimmed` : '')
       trimStatus.className = 'muted'
       trimFilesList.innerHTML = files.map(file => {
         const url = trimMediaUrl(month, file)
         const classes = [
           trimSelectedFile === file ? 'active' : '',
           trimIsDeleted(file) ? 'deleted' : '',
+          trimPointsFor(file).length > 0 ? 'trimmed' : '',
+          trimApplyProcessingFiles.has(file) ? 'processing' : '',
         ].filter(Boolean).join(' ')
         return `<li><a href="${escapeHtml(url)}" data-file="${escapeHtml(file)}"${classes ? ` class="${classes}"` : ''}>${escapeHtml(file)}</a></li>`
       }).join('')
       if (trimSelectedFile && !files.includes(trimSelectedFile)) clearTrimPreview()
-      updateTrimDeleteButton()
+      updateTrimControls()
     }
 
     function selectTrimFile(file) {
+      if (trimApplyProcessingFiles.has(file)) return
       const link = Array.from(trimFilesList.querySelectorAll('a'))
         .find(a => a.dataset.file === file)
       if (!link) return
+      if (file !== trimSelectedFile) {
+        void flushTrimPointSave()
+        selectedTrimPointIndex = null
+      }
       trimSelectedFile = file
       trimFilesList.querySelectorAll('a.active').forEach(a => a.classList.remove('active'))
       link.classList.add('active')
@@ -501,11 +872,11 @@
       trimVideo.src = link.href
       trimVideo.load()
       trimVideo.play().catch(() => {})
-      updateTrimDeleteButton()
+      updateTrimControls()
     }
 
     function moveTrimSelection(delta) {
-      const month = trimMonthSelect.value
+      const month = folderSelect.value
       if (!month) return
       const files = foldersData.trimFiles?.[month] ?? []
       if (files.length === 0) return
@@ -529,64 +900,68 @@
       trimVideo.currentTime = Math.max(0, Math.min(duration, trimVideo.currentTime + delta))
     }
 
-    async function toggleTrimDeletion() {
-      const month = trimMonthSelect.value
-      const file = trimSelectedFile
-      if (!month || !file || trimPending || trimStateMonth !== month) return
+    async function saveTrimState(month, file, patch) {
+      if (trimPointSaveTimer !== null) {
+        clearTimeout(trimPointSaveTimer)
+        trimPointSaveTimer = null
+      }
+      pendingTrimPointSave = null
       trimPending = true
-      updateTrimDeleteButton()
+      updateTrimControls()
       try {
         const response = await fetch(`/trim-state?${new URLSearchParams({ month })}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ file, deleted: !trimIsDeleted(file) }),
+          body: JSON.stringify({ file, ...patch }),
         })
         if (!response.ok) throw new Error('Save failed')
-        trimState = await response.json()
-        trimStateMonth = month
-        renderTrimFiles()
+        const state = await response.json()
+        if (month === folderSelect.value) {
+          trimState = state
+          trimStateMonth = month
+          renderTrimFiles()
+        }
       } catch {
-        trimStatus.textContent = 'Could not save deletion mark'
+        trimStatus.textContent = 'Could not save trim state'
         trimStatus.className = 'error'
       } finally {
         trimPending = false
-        updateTrimDeleteButton()
+        updateTrimControls()
       }
+    }
+
+    function toggleTrimDeletion() {
+      const month = folderSelect.value
+      const file = trimSelectedFile
+      if (!month || !file || trimPending || trimStateMonth !== month) return
+      return saveTrimState(month, file, { deleted: !trimIsDeleted(file) })
+    }
+
+    function addTrimPoint() {
+      const month = folderSelect.value
+      const file = trimSelectedFile
+      if (!month || !file || trimPending || trimStateMonth !== month) return
+      const existing = trimPointsFor(file)
+      if (existing.length >= 2) return
+      const time = trimVideo.currentTime
+      if (!Number.isFinite(time)) return
+      const rounded = Math.round(time * 1000) / 1000
+      const points = [...new Set([...existing, rounded])].sort((a, b) => a - b)
+      if (points.length === existing.length) return
+      selectedTrimPointIndex = points.indexOf(rounded)
+      return saveTrimState(month, file, { trimPoints: points })
     }
 
     function applyFolders(data) {
       if (!data || data.revision === foldersRevision) return
       foldersRevision = data.revision
       foldersData = data
-      const previous = folderSelect.value || concatFolderSelect.value || trimMonthSelect.value
-      const previousTrim = trimMonthSelect.value
-      
-      // Populate convert folder select
-      const convertOptions = foldersData.folders.map(f =>
-        `<option value="${escapeHtml(f)}">${escapeHtml(f)} (${foldersData.counts[f] ?? 0})</option>`
-      ).join('')
-      folderSelect.innerHTML = convertOptions
-      folderSelect.disabled = foldersData.folders.length === 0
-      
-      // Populate concat folder select with burned file counts
-      const concatOptions = foldersData.folders.map(f =>
-        `<option value="${escapeHtml(f)}">${escapeHtml(f)} (${foldersData.concatCounts[f] ?? 0})</option>`
-      ).join('')
-      concatFolderSelect.innerHTML = concatOptions
-      concatFolderSelect.disabled = foldersData.folders.length === 0
+      const previous = folderSelect.value
+      renderFolderOptions()
 
-      // Populate trim month select with video file counts
-      const trimOptions = '<option value="">Select a month</option>' +
-        foldersData.folders.map(f =>
-          `<option value="${escapeHtml(f)}">${escapeHtml(f)} (${foldersData.videoCounts?.[f] ?? 0})</option>`
-        ).join('')
-      trimMonthSelect.innerHTML = trimOptions
-      trimMonthSelect.disabled = foldersData.folders.length === 0
-      
       // Restore previous selection if it still exists, otherwise use first folder
       const newValue = previous && foldersData.folders.includes(previous) ? previous : (foldersData.folders[0] || '')
       setFolderValue(newValue)
-      trimMonthSelect.value = previousTrim && foldersData.folders.includes(previousTrim) ? previousTrim : ''
       if (lastStatus) {
         renderControls(lastStatus)
         renderConcatControls(lastStatus)
@@ -608,6 +983,16 @@
       renderJobs()
       renderControls(lastStatus)
       renderConcatControls(lastStatus)
+
+      // Track trim apply progress and clear the running flag when done.
+      const trimApplyActive = (lastStatus.activeTrimApplies?.length ?? 0) > 0 || (lastStatus.trimApplyQueueSize ?? 0) > 0
+      if (trimApplyRunning && !trimApplyActive) {
+        trimApplyRunning = false
+        trimApplyProcessingFiles = new Set()
+        // Reload trim state so trimmed files show updated state.
+        if (folderSelect.value) void loadTrimState(folderSelect.value)
+      }
+      updateTrimApplyButton()
 
       if (!settingsDirty && lastStatus.settings) {
         setSettingsForm(lastStatus.settings)
@@ -632,27 +1017,17 @@
 
     folderSelect.addEventListener('change', () => {
       setFolderValue(folderSelect.value)
-      if (lastStatus) renderControls(lastStatus)
-      renderTrimFiles(true)
-    })
-
-    concatFolderSelect.addEventListener('change', () => {
-      setFolderValue(concatFolderSelect.value)
-      if (lastStatus) renderControls(lastStatus)
-      renderTrimFiles(true)
-    })
-
-    trimMonthSelect.addEventListener('change', () => {
-      if (trimMonthSelect.value) {
-        folderSelect.value = trimMonthSelect.value
-        concatFolderSelect.value = trimMonthSelect.value
-        if (lastStatus) {
-          renderControls(lastStatus)
-          renderConcatControls(lastStatus)
-        }
+      if (lastStatus) {
+        renderControls(lastStatus)
+        renderConcatControls(lastStatus)
       }
       renderTrimFiles(true)
       syncTrimState()
+    })
+
+    concatOutput.addEventListener('input', () => {
+      // Clear auto-generated tracking when user manually edits
+      concatOutputAutoValue = null
     })
 
     trimFilesList.addEventListener('click', (event) => {
@@ -662,8 +1037,243 @@
       selectTrimFile(link.dataset.file)
     })
 
+    trimVideo.addEventListener('loadedmetadata', renderTrimTimeline)
+    trimVideo.addEventListener('durationchange', renderTrimTimeline)
+    trimVideo.addEventListener('timeupdate', renderTrimTimeline)
+    trimVideo.addEventListener('seeked', renderTrimTimeline)
+
+    let draggingTrimPoint = null
+
+    function trimTimeFromClientX(clientX) {
+      const duration = trimVideo.duration
+      if (!Number.isFinite(duration) || duration <= 0) return null
+      const rect = trimTimelineTrack.getBoundingClientRect()
+      if (rect.width <= 0) return null
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+      return Math.round(ratio * duration * 1000) / 1000
+    }
+
+    function setTrimPoints(file, points, index) {
+      const ordered = points.slice()
+      let nextIndex = index
+      if (ordered.length === 2 && index !== null && ordered[0] > ordered[1]) {
+        ;[ordered[0], ordered[1]] = [ordered[1], ordered[0]]
+        if (index === 0) nextIndex = 1
+        else if (index === 1) nextIndex = 0
+      }
+      trimState = {
+        ...trimState,
+        files: {
+          ...trimState.files,
+          [file]: { ...trimState.files?.[file], trimPoints: ordered },
+        },
+      }
+      return nextIndex
+    }
+
+    function scheduleTrimPointSave() {
+      const month = folderSelect.value
+      const file = trimSelectedFile
+      if (!month || !file) return
+      pendingTrimPointSave = { month, file, points: trimPointsFor(file) }
+      if (trimPointSaveTimer !== null) clearTimeout(trimPointSaveTimer)
+      trimPointSaveTimer = setTimeout(() => {
+        trimPointSaveTimer = null
+        void flushTrimPointSave()
+      }, 200)
+    }
+
+    async function flushTrimPointSave() {
+      if (trimPointSaveTimer !== null) {
+        clearTimeout(trimPointSaveTimer)
+        trimPointSaveTimer = null
+      }
+      const pending = pendingTrimPointSave
+      pendingTrimPointSave = null
+      if (!pending) return
+      await saveTrimState(pending.month, pending.file, { trimPoints: pending.points })
+    }
+
+    function stepSelectedTrimPoint(delta) {
+      const month = folderSelect.value
+      const file = trimSelectedFile
+      const index = selectedTrimPointIndex
+      if (!month || !file || index === null || trimPending || trimStateMonth !== month) return
+      const duration = trimVideo.duration
+      const points = trimPointsFor(file)
+      if (!Number.isFinite(duration) || duration <= 0 || index >= points.length) return
+      const next = Math.max(0, Math.min(duration,
+        Math.round((points[index] + delta * FRAME_STEP_SECONDS) * 1000) / 1000))
+      if (next === points[index]) return
+      const updated = points.slice()
+      updated[index] = next
+      selectedTrimPointIndex = setTrimPoints(file, updated, index)
+      trimVideo.pause()
+      trimVideo.currentTime = next
+      updateTrimControls()
+      scheduleTrimPointSave()
+    }
+
+    async function deleteSelectedTrimPoint() {
+      const month = folderSelect.value
+      const file = trimSelectedFile
+      const index = selectedTrimPointIndex
+      if (!month || !file || index === null || trimPending || trimStateMonth !== month) return
+      const points = trimPointsFor(file)
+      if (index >= points.length) return
+      selectedTrimPointIndex = null
+      await saveTrimState(month, file, { trimPoints: points.filter((_, i) => i !== index) })
+    }
+
+    function seekFromTrimTimeline(event) {
+      const time = trimTimeFromClientX(event.clientX)
+      if (time === null) return
+      selectedTrimPointIndex = null
+      trimVideo.currentTime = time
+      updateTrimControls()
+    }
+
+    trimTimelineTrack.addEventListener('pointerdown', (event) => {
+      if (event.target.closest('.trim-timeline-marker')) return
+      seekFromTrimTimeline(event)
+      trimTimelineTrack.setPointerCapture(event.pointerId)
+    })
+    trimTimelineTrack.addEventListener('pointermove', (event) => {
+      if (trimTimelineTrack.hasPointerCapture(event.pointerId)) seekFromTrimTimeline(event)
+    })
+
+    function updateDraggedTrimPoint(clientX) {
+      if (!draggingTrimPoint) return
+      const month = folderSelect.value
+      const file = trimSelectedFile
+      if (!month || !file || month !== draggingTrimPoint.month || file !== draggingTrimPoint.file) return
+      const time = trimTimeFromClientX(clientX)
+      if (time === null) return
+
+      const points = trimPointsFor(file).slice()
+      if (draggingTrimPoint.index >= points.length) return
+      points[draggingTrimPoint.index] = time
+      draggingTrimPoint.index = setTrimPoints(file, points, draggingTrimPoint.index)
+      selectedTrimPointIndex = draggingTrimPoint.index
+      draggingTrimPoint.moved = true
+      trimVideo.currentTime = time
+      updateTrimControls()
+    }
+
+    async function finishTrimPointDrag() {
+      if (!draggingTrimPoint) return
+      const { month, file, moved } = draggingTrimPoint
+      draggingTrimPoint = null
+      if (!moved) {
+        await flushTrimPointSave()
+        return
+      }
+      if (!month || !file || folderSelect.value !== month || trimSelectedFile !== file) return
+      await saveTrimState(month, file, { trimPoints: trimPointsFor(file) })
+    }
+
+    for (const marker of [trimStartMarker, trimEndMarker]) {
+      marker.addEventListener('pointerdown', (event) => {
+        if (trimPending || trimApplyRunning) return
+        const month = folderSelect.value
+        const file = trimSelectedFile
+        if (!month || !file || trimStateMonth !== month) return
+        const index = Number(marker.dataset.index)
+        const points = trimPointsFor(file)
+        if (!Number.isInteger(index) || index < 0 || index >= points.length) return
+        event.preventDefault()
+        event.stopPropagation()
+        selectedTrimPointIndex = index
+        draggingTrimPoint = { index, month, file, moved: false }
+        marker.setPointerCapture(event.pointerId)
+        trimVideo.pause()
+        trimVideo.currentTime = points[index]
+        updateTrimControls()
+      })
+      marker.addEventListener('pointermove', (event) => {
+        if (!draggingTrimPoint || !marker.hasPointerCapture(event.pointerId)) return
+        updateDraggedTrimPoint(event.clientX)
+      })
+      marker.addEventListener('pointerup', (event) => {
+        if (!marker.hasPointerCapture(event.pointerId)) return
+        void finishTrimPointDrag()
+      })
+      marker.addEventListener('pointercancel', (event) => {
+        if (!marker.hasPointerCapture(event.pointerId)) return
+        void finishTrimPointDrag()
+      })
+    }
+
+    trimPointButton.addEventListener('click', () => {
+      void addTrimPoint()
+    })
+
+    trimPointDeleteButton.addEventListener('click', () => {
+      void deleteSelectedTrimPoint()
+    })
+
     trimDeleteButton.addEventListener('click', () => {
       void toggleTrimDeletion()
+    })
+
+    async function applyTrimState() {
+      const month = folderSelect.value
+      if (!month || trimApplyRunning || trimStateMonth !== month) return
+      const { deletes, trims } = countTrimActions()
+      if (deletes === 0 && trims === 0) return
+
+      const parts = []
+      if (deletes > 0) parts.push(`permanently delete ${deletes} file${deletes === 1 ? '' : 's'}`)
+      if (trims > 0) parts.push(`trim ${trims} file${trims === 1 ? '' : 's'} to their marked ranges`)
+      const message = `This will ${parts.join(' and ')}.\n\nThis action cannot be undone. Continue?`
+      if (!window.confirm(message)) return
+
+      trimApplyRunning = true
+      updateTrimApplyButton()
+      trimStatus.textContent = 'Applying changes…'
+      trimStatus.className = 'muted'
+
+      try {
+        const response = await fetch(`/trim-apply?${new URLSearchParams({ month })}`, { method: 'POST' })
+        const body = await response.json().catch(() => ({}))
+        if (!response.ok || body.ok === false) {
+          trimStatus.textContent = body.message || 'Apply failed'
+          trimStatus.className = 'error'
+          trimApplyRunning = false
+          trimApplyProcessingFiles = new Set()
+          updateTrimApplyButton()
+          return
+        }
+
+        const { deleted = 0, queued = 0, processingFiles = [] } = body
+        trimApplyProcessingFiles = new Set(processingFiles)
+        trimStatus.textContent = `Applied: ${deleted} deleted, ${queued} trim${queued === 1 ? '' : 's'} queued` +
+          (body.deleteErrors?.length ? ` · ${body.deleteErrors.length} delete error(s)` : '')
+        if (body.deleteErrors?.length) trimStatus.className = 'error'
+
+        // Reload trim state so deleted files disappear immediately.
+        await loadTrimState(month)
+      } catch {
+        trimStatus.textContent = 'Apply request failed'
+        trimStatus.className = 'error'
+        trimApplyRunning = false
+        trimApplyProcessingFiles = new Set()
+        updateTrimApplyButton()
+      } finally {
+        // trimApplyRunning stays true while queued trims are in flight.
+        // It will be cleared once the status stream reports no active/queued trim applies.
+        const { deletes: d, trims: t } = countTrimActions()
+        if (d === 0 && t === 0 && (lastStatus?.trimApplyQueueSize ?? 0) === 0 && (lastStatus?.activeTrimApplies?.length ?? 0) === 0) {
+          trimApplyRunning = false
+          trimApplyProcessingFiles = new Set()
+          updateTrimApplyButton()
+          renderTrimFiles()
+        }
+      }
+    }
+
+    trimApplyButton.addEventListener('click', () => {
+      void applyTrimState()
     })
 
     document.addEventListener('keydown', (event) => {
@@ -684,11 +1294,20 @@
           break
         case 'ArrowRight':
           event.preventDefault()
-          seekTrimPlayback(5)
+          if (selectedTrimPointIndex !== null && !trimApplyRunning) stepSelectedTrimPoint(1)
+          else seekTrimPlayback(5)
           break
         case 'ArrowLeft':
           event.preventDefault()
-          seekTrimPlayback(-5)
+          if (selectedTrimPointIndex !== null && !trimApplyRunning) stepSelectedTrimPoint(-1)
+          else seekTrimPlayback(-5)
+          break
+        case 'Delete':
+        case 'Backspace':
+          if (selectedTrimPointIndex !== null && !trimApplyRunning) {
+            event.preventDefault()
+            void deleteSelectedTrimPoint()
+          }
           break
         case ' ':
           event.preventDefault()
@@ -696,8 +1315,46 @@
           break
         case 'd':
         case 'D':
-          event.preventDefault()
-          void toggleTrimDeletion()
+          if (!trimApplyRunning) {
+            event.preventDefault()
+            void toggleTrimDeletion()
+          }
+          break
+        case 't':
+        case 'T':
+          if (!trimApplyRunning) {
+            event.preventDefault()
+            void addTrimPoint()
+          }
+          break
+        case 'Escape':
+          if (selectedTrimPointIndex !== null) {
+            event.preventDefault()
+            selectedTrimPointIndex = null
+            updateTrimControls()
+          }
+          break
+        case 'Home':
+          if (trimSelectedFile) {
+            const pts = trimPointsFor(trimSelectedFile)
+            if (pts.length > 0) {
+              event.preventDefault()
+              selectedTrimPointIndex = 0
+              trimVideo.currentTime = pts[0]
+              updateTrimControls()
+            }
+          }
+          break
+        case 'End':
+          if (trimSelectedFile) {
+            const pts = trimPointsFor(trimSelectedFile)
+            if (pts.length > 1) {
+              event.preventDefault()
+              selectedTrimPointIndex = 1
+              trimVideo.currentTime = pts[1]
+              updateTrimControls()
+            }
+          }
           break
       }
     })
@@ -710,7 +1367,7 @@
       renderConcatControls(lastStatus ?? {})
 
       const params = new URLSearchParams({ output: concatOutput.value.trim() || 'merged.mkv' })
-      if (concatFolderSelect.value) params.set('folder', concatFolderSelect.value)
+      if (folderSelect.value) params.set('folder', folderSelect.value)
       try {
         const response = await fetch(`/concatenate?${params}`, { method: 'post' })
         const body = await response.json().catch(() => ({}))

@@ -11,8 +11,9 @@ import { concatenateFolder, DEFAULT_OUTPUT } from './concatenate.ts';
 import { VIDEO_MIME_TYPES } from './trim.ts';
 import { ProcessQueue } from './process-queue.ts';
 import { MediaIndex } from './media-index.ts';
-import { readTrimState, updateTrimFile } from './trim-state.ts';
+import { readTrimState, updateTrimFile, type TrimFileState } from './trim-state.ts';
 import { getSettings, updateSettings } from './settings.ts';
+import { processTrimJob, deleteVideoFile, type TrimApplyJob } from './trim-apply.ts';
 import { Logger } from 'tslog';
 
 const log = new Logger({ name: 'server' });
@@ -77,6 +78,12 @@ const concatenationQueue = new ProcessQueue<ConcatenationJob>(
     await concatenateFolder(job.folder, signal, job.output)
   },
   1,
+)
+const trimApplyQueue = new ProcessQueue<TrimApplyJob>(
+  async (job, signal) => {
+    await processTrimJob(job, signal)
+  },
+  getSettings().parallelJobs,
 )
 const mediaIndex = new MediaIndex(DIR);
 
@@ -176,15 +183,114 @@ app.post('/trim-state', async (c) => {
     return c.json({ ok: false, message: 'Invalid month' }, 400)
   }
 
-  const body = await c.req.json<{ file?: unknown; deleted?: unknown }>().catch(() => null)
-  if (!body || typeof body.file !== 'string' || typeof body.deleted !== 'boolean') {
+  const body = await c.req.json<{ file?: unknown; deleted?: unknown; trimPoints?: unknown }>().catch(() => null)
+  if (!body || typeof body.file !== 'string') {
+    return c.json({ ok: false, message: 'Invalid request body' }, 400)
+  }
+  const patch: TrimFileState = {}
+  if (body.deleted !== undefined) {
+    if (typeof body.deleted !== 'boolean') {
+      return c.json({ ok: false, message: 'Invalid deleted value' }, 400)
+    }
+    patch.deleted = body.deleted
+  }
+  if (body.trimPoints !== undefined) {
+    if (
+      !Array.isArray(body.trimPoints) ||
+      body.trimPoints.length > 2 ||
+      !body.trimPoints.every((point) => typeof point === 'number' && Number.isFinite(point) && point >= 0)
+    ) {
+      return c.json({ ok: false, message: 'Invalid trim points' }, 400)
+    }
+    patch.trimPoints = [...body.trimPoints].sort((a, b) => a - b)
+  }
+  if (Object.keys(patch).length === 0) {
     return c.json({ ok: false, message: 'Invalid request body' }, 400)
   }
   if (!mediaIndex.videoFilesInFolder(month).includes(body.file)) {
     return c.json({ ok: false, message: 'File not found' }, 404)
   }
 
-  return c.json(await updateTrimFile(targetDir, body.file, { deleted: body.deleted }))
+  return c.json(await updateTrimFile(targetDir, body.file, patch))
+})
+
+/** Resolve a trim-state relative file path to an absolute path inside `targetDir`. */
+function resolveTrimFilePath(targetDir: string, file: string): string | undefined {
+  const resolved = path.join(targetDir, ...file.split('/'))
+  if (!resolved.startsWith(path.resolve(targetDir) + path.sep)) return undefined
+  return resolved
+}
+
+app.post('/trim-apply', async (c) => {
+  const month = c.req.query('month')
+  const targetDir = month ? folderPath(month) : undefined
+  if (!month || !targetDir) {
+    return c.json({ ok: false, message: 'Invalid month' }, 400)
+  }
+
+  const state = await readTrimState(targetDir)
+  const videoFiles = new Set(mediaIndex.videoFilesInFolder(month))
+
+  const toDelete: Array<{ file: string; filePath: string }> = []
+  const toTrim: TrimApplyJob[] = []
+
+  for (const [file, entry] of Object.entries(state.files)) {
+    if (!videoFiles.has(file)) continue
+    const filePath = resolveTrimFilePath(targetDir, file)
+    if (!filePath) continue
+
+    if (entry.deleted) {
+      toDelete.push({ file, filePath })
+    } else if (entry.trimPoints && entry.trimPoints.length === 2) {
+      toTrim.push({
+        targetDir,
+        month,
+        file,
+        filePath,
+        start: entry.trimPoints[0],
+        end: entry.trimPoints[1],
+      })
+    }
+  }
+
+  if (toDelete.length === 0 && toTrim.length === 0) {
+    return c.json({ ok: true, deleted: 0, queued: 0, message: 'Nothing to apply' })
+  }
+
+  // Perform deletions immediately — they're fast (just unlink).
+  let deleted = 0
+  const deleteErrors: string[] = []
+  for (const { file, filePath } of toDelete) {
+    try {
+      await deleteVideoFile(filePath)
+      await updateTrimFile(targetDir, file, { deleted: false })
+      deleted++
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log.error('failed to delete file', { filePath, message })
+      deleteErrors.push(`${file}: ${message}`)
+    }
+  }
+
+  // Queue trim jobs to run in parallel via the worker pool.
+  if (toTrim.length > 0) {
+    void Promise.all(
+      toTrim.map((job) =>
+        trimApplyQueue.add(job).catch((error) => {
+          if (error instanceof Error && error.name === 'AbortError') return
+          log.error('trim job failed', { file: job.file, message: error instanceof Error ? error.message : String(error) })
+        }),
+      ),
+    )
+  }
+
+  return c.json({
+    ok: true,
+    deleted,
+    queued: toTrim.length,
+    processingFiles: [...new Set([...toDelete.map(d => d.file), ...toTrim.map(t => t.file)])],
+    deleteErrors: deleteErrors.length > 0 ? deleteErrors : undefined,
+  })
 })
 
 app.get('/trim-media', async (c) => {
@@ -257,7 +363,8 @@ app.get('/trim-media', async (c) => {
 app.post('/stop', async (c) => {
   processQueue.cancel()
   concatenationQueue.cancel()
-  await Promise.all([processQueue.onIdle(), concatenationQueue.onIdle()])
+  trimApplyQueue.cancel()
+  await Promise.all([processQueue.onIdle(), concatenationQueue.onIdle(), trimApplyQueue.onIdle()])
 
   return c.text('ok');
 })
@@ -271,6 +378,7 @@ app.post('/settings', async (c) => {
   const settings = updateSettings(body)
 
   processQueue.setConcurrency(settings.parallelJobs)
+  trimApplyQueue.setConcurrency(settings.parallelJobs)
 
   return c.json(settings)
 })
@@ -295,6 +403,13 @@ async function buildStatus() {
     activeConcatenations: concatenationQueue.activeItems.map((a) => ({
       folder: path.basename(a.item.folder) || a.item.folder,
       output: a.item.output,
+      startedAt: a.startedAt.toString(),
+    })),
+    trimApplyQueueSize: trimApplyQueue.size,
+    trimApplyProgress: trimApplyQueue.progress,
+    activeTrimApplies: trimApplyQueue.activeItems.map((a) => ({
+      file: path.basename(a.item.filePath),
+      month: a.item.month,
       startedAt: a.startedAt.toString(),
     })),
   }
